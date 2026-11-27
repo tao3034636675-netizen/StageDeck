@@ -1,0 +1,57 @@
+name: Windows MSVC Build & Unit Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Command Prompt (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (Ninja Release)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build all targets
+        run: cmake --build build
+
+      - name: Run headless C++20 unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(
+            'StageDeckPhase2LayoutTests.exe',
+            'StageDeckPhase4PendingUnitTests.exe',
+            'StageDeckPhase4FlightUnitTests.exe',
+            'StageDeckPhase5DragUnitTests.exe',
+            'StageDeckPhase8UnitTests.exe',
+            'StageDeckFullSpecUnitTests.exe'
+          )
+          foreach ($t in $tests) {
+            Write-Host "=== Running $t ==="
+            & ".\build\tests\$t"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload portable Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: StageDeck-win64-release
+          path: |
+            build/src/StageDeck.exe
+            build/src/StageDeckWatchdog.exe
+            启动StageDeck.bat
+            tools_start_stagedeck.ps1
+            要接管的程序.txt
+            LICENSE
+            README.md

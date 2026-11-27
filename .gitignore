@@ -1,0 +1,44 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.res
+
+# IDE & editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Local runtime, drafts, release bundles & test artifacts
+成品/
+草稿/
+deliverables/
+drafts/
+evidence/
+backup/
+scratch/
+*.log
+*.bak
+*.dmp
+*.zip
+*.7z
+*.mp4
+*.bmp
+*.png
+!docs/**/*.png

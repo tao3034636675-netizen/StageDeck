@@ -1,0 +1,102 @@
+﻿param(
+    [switch]$Autostart,
+    [switch]$Uninstall
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$inst = Join-Path $env:LOCALAPPDATA 'Programs\StageDeck'
+$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\StageDeck'
+$suLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\StageDeck.lnk'
+$cfgDir = Join-Path $env:LOCALAPPDATA 'StageDeck'
+$cfgPath = Join-Path $cfgDir 'settings.json'
+
+if ($Uninstall) {
+    $instExe = Join-Path $inst 'StageDeck.exe'
+    if (Test-Path $instExe) {
+        $rescueProc = Start-Process -FilePath $instExe -ArgumentList '--rescue' -Wait -PassThru
+        if ($rescueProc.ExitCode -eq 21) {
+            Write-Host '救援未能恢复全部窗口，已中止卸载以避免窗口永久隐藏。请先排查并恢复窗口后再卸载。'
+            exit 21
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue | ForEach-Object {
+        try { $_.CloseMainWindow() | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 400
+    Remove-Item $suLnk -Force -ErrorAction SilentlyContinue
+    Remove-Item $sm -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $cfgPath) {
+        try {
+            $obj = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $obj | Add-Member -NotePropertyName autoStart -NotePropertyValue $false -Force
+            [System.IO.File]::WriteAllText($cfgPath, ($obj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+        } catch {}
+    }
+    if (Test-Path $inst) { Remove-Item $inst -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host 'StageDeck 已卸载干净（含开机自启快捷方式）。'
+    exit 0
+}
+
+$bin = Join-Path $root 'build\src'
+if (-not (Test-Path (Join-Path $bin 'StageDeck.exe'))) {
+    Write-Host "找不到编译产物 $bin\StageDeck.exe ，请先完成编译。"
+    exit 1
+}
+
+$enableAuto = $Autostart.IsPresent
+if (-not $enableAuto -and [Environment]::UserInteractive -and $args -notcontains '--no-autostart') {
+    $ans = Read-Host '是否同时开启开机自动启动？(Y/n)'
+    $enableAuto = ($ans -ne 'n' -and $ans -ne 'N')
+}
+
+New-Item -ItemType Directory -Force $inst, $sm | Out-Null
+Copy-Item (Join-Path $bin 'StageDeck.exe') (Join-Path $inst 'StageDeck.exe') -Force
+Copy-Item (Join-Path $bin 'StageDeckWatchdog.exe') (Join-Path $inst 'StageDeckWatchdog.exe') -Force
+if (-not (Test-Path (Join-Path $inst '要接管的程序.txt'))) {
+    Copy-Item (Join-Path $root '要接管的程序.txt') (Join-Path $inst '要接管的程序.txt') -Force
+}
+Copy-Item (Join-Path $root '启动StageDeck.bat') (Join-Path $inst '启动StageDeck.bat') -Force
+Copy-Item (Join-Path $root 'tools_start_stagedeck.ps1') (Join-Path $inst 'tools_start_stagedeck.ps1') -Force
+Copy-Item (Join-Path $root '安装StageDeck.bat') (Join-Path $inst '安装StageDeck.bat') -Force
+Copy-Item $PSCommandPath (Join-Path $inst 'tools_install_stagedeck.ps1') -Force
+Copy-Item (Join-Path $root '卸载StageDeck.bat') (Join-Path $inst '卸载StageDeck.bat') -Force
+
+$exeInst = Join-Path $inst 'StageDeck.exe'
+$ws = New-Object -ComObject WScript.Shell
+$s1 = $ws.CreateShortcut((Join-Path $sm 'StageDeck.lnk'))
+$s1.TargetPath = (Join-Path $inst '启动StageDeck.bat')
+$s1.WorkingDirectory = $inst
+$s1.IconLocation = "$exeInst,0"
+$s1.Save()
+
+$s2 = $ws.CreateShortcut((Join-Path $sm '卸载 StageDeck.lnk'))
+$s2.TargetPath = (Join-Path $inst '卸载StageDeck.bat')
+$s2.WorkingDirectory = $inst
+$s2.IconLocation = "$exeInst,0"
+$s2.Save()
+
+if ($enableAuto) {
+    $s3 = $ws.CreateShortcut($suLnk)
+    $s3.TargetPath = $exeInst
+    $s3.Arguments = '--enable-hide --strip --allow-proc *'
+    $s3.WorkingDirectory = $inst
+    $s3.Description = 'StageDeck 台前调度开机自启'
+    $s3.IconLocation = "$exeInst,0"
+    $s3.WindowStyle = 1
+    $s3.Save()
+
+    New-Item -ItemType Directory -Force $cfgDir | Out-Null
+    if (Test-Path $cfgPath) {
+        $obj = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $obj | Add-Member -NotePropertyName autoStart -NotePropertyValue $true -Force
+        [System.IO.File]::WriteAllText($cfgPath, ($obj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+    } else {
+        $json = ([ordered]@{ version = 1; autoStart = $true } | ConvertTo-Json)
+        [System.IO.File]::WriteAllText($cfgPath, $json, [System.Text.UTF8Encoding]::new($false))
+    }
+    Write-Host '已安装并开启 Windows 开机自动启动（Startup 快捷方式 + settings.json 已同步）。'
+} else {
+    Remove-Item $suLnk -Force -ErrorAction SilentlyContinue
+    Write-Host '已安装至用户目录（未开启开机自启）。'
+}
