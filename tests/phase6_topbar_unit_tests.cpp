@@ -2,14 +2,19 @@
 #include "core/DesktopDrawerController.h"
 #include "core/StripController.h"
 #include "core/TopBarController.h"
+#include "visual/CaptureService.h"
 #include "visual/DesktopDrawerOverlay.h"
 #include "visual/DesktopItemsBridge.h"
 #include "visual/LiquidGlassSurface.h"
 #include "visual/RightDockOverlay.h"
+#include "visual/SettingsWindow.h"
+#include "visual/StripRenderer.h"
 #include "visual/TopBarOverlay.h"
 #include "visual/TopBarRenderer.h"
 #include "visual/TrayBridge.h"
 
+#include <commctrl.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -1312,6 +1317,391 @@ void testRightDockTransparentPillPinnedShortcutsAndFullscreenHide() {
     if (SUCCEEDED(comHr)) CoUninitialize();
 }
 
+int countCurrentProcessThreads() noexcept {
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    int cnt = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID == pid) ++cnt;
+    }
+    CloseHandle(snap);
+    return cnt;
+}
+
+void testResourceLeakAndSharedGpuRegression() {
+    std::printf("[Test 14] Shared LiquidGlass GPU device, TopBar/Capture churn leak & GSMTC stop regression\n");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    auto makeDummyHwnd = [](bool layered, int w, int h) -> HWND {
+        const DWORD ex = layered ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED)
+                                 : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP);
+        return CreateWindowExW(ex, L"STATIC", L"SD_LeakTestDummy", WS_POPUP,
+            -2000, -2000, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    };
+
+    // 1. Multiple LiquidGlassSurface instances must share ONE GPU D3D11 device (no 4x AMD driver thread bloat)
+    HWND w1 = makeDummyHwnd(false, 200, 120);
+    HWND w2 = makeDummyHwnd(false, 200, 120);
+    HWND w3 = makeDummyHwnd(false, 200, 120);
+    HWND w4 = makeDummyHwnd(false, 200, 120);
+    {
+        LiquidGlassSurface g1, g2, g3, g4;
+        check(g1.init(w1), "LiquidGlassSurface g1 initialized");
+        const int thrAfterG1 = countCurrentProcessThreads();
+        check(g2.init(w2) && g3.init(w3) && g4.init(w4), "LiquidGlassSurface g2..g4 initialized");
+        const int thrAfterG4 = countCurrentProcessThreads();
+        if (g1.hasGpuPipeline()) {
+            check(g1.d3dDevice() != nullptr &&
+                  g1.d3dDevice() == g2.d3dDevice() &&
+                  g2.d3dDevice() == g3.d3dDevice() &&
+                  g3.d3dDevice() == g4.d3dDevice(),
+                "All 4 LiquidGlassSurface instances share a single ID3D11Device");
+            check(thrAfterG1 > 0 && thrAfterG4 >= thrAfterG1 && (thrAfterG4 - thrAfterG1) <= 1,
+                "Adding LiquidGlassSurface g2..g4 spawns <= 1 additional thread");
+        }
+        g4.shutdown();
+        g3.shutdown();
+        g2.shutdown();
+        g1.shutdown();
+    }
+    for (HWND hw : { w1, w2, w3, w4 }) {
+        if (hw) DestroyWindow(hw);
+    }
+
+    // 2. TopBarRenderer attach/render/detach churn regression (20 cycles)
+    {
+        TopBarController ctrl;
+        TopBarConfig cfg{};
+        ctrl.setConfig(cfg, 1280.0f, 720.0f, 1.0f);
+        TopBarMetrics m{};
+        m.hasWifi = true;
+        m.wifiConnected = true;
+        m.wifiSsid = L"LeakTestNet";
+        m.hasBluetooth = true;
+        m.bluetoothEnabled = true;
+        ctrl.setMetrics(m);
+
+        HWND barHw = makeDummyHwnd(true, 1280, 24);
+        HWND popHw = makeDummyHwnd(false, 360, 420);
+        TopBarRenderer ren;
+        check(ren.initialize(), "TopBarRenderer initializes without creating unused D3D11 device");
+
+        // Warm-up 1 cycle
+        ren.attachWindowSurface(barHw, 1280, 24, false, true);
+        ren.attachWindowSurface(popHw, 360, 420, true, true);
+        ctrl.onMouseClick(1240.0f, 12.0f);
+        PreviewPixels barPx, popPx;
+        ren.renderBar(barHw, ctrl, {}, &barPx);
+        ren.capturePopupBackdrop(popHw, 0, 0, 360, 420, true);
+        ren.renderPopup(popHw, ctrl, {}, 12, &popPx);
+        ren.detachWindowSurface(popHw);
+
+        HANDLE self = GetCurrentProcess();
+        DWORD hnd0 = 0;
+        GetProcessHandleCount(self, &hnd0);
+        const DWORD gdi0 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr0 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr0 = countCurrentProcessThreads();
+
+        for (int i = 0; i < 20; ++i) {
+            const int cw = (i % 2 == 0) ? 360 : 400;
+            const int ch = (i % 2 == 0) ? 420 : 460;
+            ren.attachWindowSurface(popHw, cw, ch, true, true);
+            ren.capturePopupBackdrop(popHw, 0, 0, cw, ch, true);
+            ren.renderPopup(popHw, ctrl, {}, 12, &popPx);
+            ren.renderBar(barHw, ctrl, {}, &barPx);
+            ren.detachWindowSurface(popHw);
+        }
+
+        DWORD hnd1 = 0;
+        GetProcessHandleCount(self, &hnd1);
+        const DWORD gdi1 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr1 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr1 = countCurrentProcessThreads();
+        std::printf("  Renderer churn 20x delta: Thr=%d Hnd=%lld GDI=%lld USER=%lld\n",
+            thr1 - thr0,
+            static_cast<long long>(hnd1) - static_cast<long long>(hnd0),
+            static_cast<long long>(gdi1) - static_cast<long long>(gdi0),
+            static_cast<long long>(usr1) - static_cast<long long>(usr0));
+        check(thr1 - thr0 <= 2, "TopBarRenderer churn leaks <= 2 threads");
+        check(static_cast<long long>(gdi1) - static_cast<long long>(gdi0) <= 2, "TopBarRenderer churn leaks <= 2 GDI objects");
+        check(static_cast<long long>(usr1) - static_cast<long long>(usr0) <= 2, "TopBarRenderer churn leaks <= 2 USER objects");
+        check(static_cast<long long>(hnd1) - static_cast<long long>(hnd0) <= 64, "TopBarRenderer churn handles stay bounded");
+
+        ren.shutdown();
+        if (popHw) DestroyWindow(popHw);
+        if (barHw) DestroyWindow(barHw);
+    }
+
+    // 3. TopBarOverlay GSMTC thread boundedness & non-blocking stop under stalled RPC
+    {
+        TopBarOverlay ov;
+        RECT mon{ 0, 0, 1280, 720 };
+        check(ov.start(mon, 1.0f, {}, true), "TopBarOverlay starts cleanly for GSMTC boundedness test");
+        ov.setReserveWorkArea(false);
+        const int thrBefore = countCurrentProcessThreads();
+        for (int i = 0; i < 20; ++i) {
+            ov.pauseMediaIfPlayingAsync();
+        }
+        Sleep(150);
+        const int thrAfter = countCurrentProcessThreads();
+        const auto tStop0 = std::chrono::steady_clock::now();
+        ov.stop();
+        const double stopMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tStop0).count();
+        std::printf("  TopBarOverlay GSMTC 20x trigger: Thr delta=%d stop=%.1fms\n",
+            thrAfter - thrBefore, stopMs);
+        check(thrAfter - thrBefore <= 3, "Repeated GSMTC calls do not spawn detached threads");
+        check(stopMs < 3000.0, "TopBarOverlay::stop() never hangs on stalled NPSMSvc GSMTC RPC");
+    }
+
+    // 4. CaptureService source churn & PrintWindow/trim regression
+    {
+        HWND dummyGlass = makeDummyHwnd(false, 200, 120);
+        HWND targetWin = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC",
+            L"SD_CapTarget", WS_POPUP | WS_VISIBLE, -2000, -2000, 320, 200,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        LiquidGlassSurface capDev;
+        if (capDev.init(dummyGlass) && capDev.d3dDevice() && targetWin) {
+            CaptureService cap(capDev.d3dDevice(), dummyGlass, WM_APP + 190);
+            HANDLE self = GetCurrentProcess();
+            const DWORD gdi0 = GetGuiResources(self, GR_GDIOBJECTS);
+            const DWORD usr0 = GetGuiResources(self, GR_USEROBJECTS);
+            const int thr0 = countCurrentProcessThreads();
+            const DWORD selfPid = GetCurrentProcessId();
+
+            for (int i = 0; i < 15; ++i) {
+                const CaptureSource sOn[1]{ CaptureSource{ targetWin, selfPid, false } };
+                cap.setSources(sOn);
+                cap.captureSnapshotNow(targetWin, selfPid, 40);
+                cap.update();
+                cap.clear();
+            }
+
+            const DWORD gdi1 = GetGuiResources(self, GR_GDIOBJECTS);
+            const DWORD usr1 = GetGuiResources(self, GR_USEROBJECTS);
+            const int thr1 = countCurrentProcessThreads();
+            std::printf("  CaptureService churn 15x delta: Thr=%d GDI=%lld USER=%lld\n",
+                thr1 - thr0,
+                static_cast<long long>(gdi1) - static_cast<long long>(gdi0),
+                static_cast<long long>(usr1) - static_cast<long long>(usr0));
+            check(thr1 - thr0 <= 4, "CaptureService churn leaks <= 4 threads");
+            check(static_cast<long long>(gdi1) - static_cast<long long>(gdi0) <= 4, "CaptureService churn leaks <= 4 GDI objects");
+            check(static_cast<long long>(usr1) - static_cast<long long>(usr0) <= 4, "CaptureService churn leaks <= 4 USER objects");
+        }
+        if (targetWin) DestroyWindow(targetWin);
+        capDev.shutdown();
+        if (dummyGlass) DestroyWindow(dummyGlass);
+    }
+
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void testRealTimeWgcLiveBackdropAndOpenCloseLeakRegression() {
+    std::printf("[Test 15] Real-time WGC GPU live backdrop, shared monitor session & open/close leak regression\n");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    auto makeExcludedGlassHwnd = [](int x, int y, int w, int h) -> HWND {
+        HWND hw = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"STATIC", L"SD_LiveGlassTest", WS_POPUP,
+            x, y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (hw) SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+        return hw;
+    };
+
+    HWND wA = makeExcludedGlassHwnd(120, 120, 320, 220);
+    HWND wB = makeExcludedGlassHwnd(500, 120, 320, 220);
+    LiquidGlassSurface gA, gB;
+
+    if (gA.init(wA) && gB.init(wB) && gA.hasGpuPipeline() && gB.hasGpuPipeline()) {
+        check(gA.ensureSwapChainSize(320, 220) && gB.ensureSwapChainSize(320, 220),
+            "Live backdrop test surfaces initialize DirectComposition swapchains");
+
+        constexpr UINT kMsgLiveA = WM_APP + 210;
+        constexpr UINT kMsgLiveB = WM_APP + 211;
+        gA.setLiveBackdropActive(true, wA, kMsgLiveA, 120, 120, 320, 220);
+        check(gA.isLiveBackdropActive(), "Surface A activates real-time WGC monitor backdrop");
+
+        const int thrWithA = countCurrentProcessThreads();
+        gB.setLiveBackdropActive(true, wB, kMsgLiveB, 500, 120, 320, 220);
+        check(gB.isLiveBackdropActive(), "Surface B joins shared WGC monitor backdrop");
+        const int thrWithAB = countCurrentProcessThreads();
+        check(thrWithAB - thrWithA <= 1,
+            "Second concurrent LiquidGlassSurface shares the same HMONITOR WGC session (<=1 extra thread)");
+
+        LiquidGlassFrameParams params{};
+        params.anchorX = 160.0f;
+        params.anchorY = 110.0f;
+        params.cardWidth = 280.0f;
+        params.cardHeight = 180.0f;
+        params.cornerRadiusPx = 22.0f;
+        params.smoothRatio = 1.60f;
+        params.squircleExp = 3.8f;
+        params.opacity = 1.0f;
+        params.meniscusAxis = GlassMeniscusAxis::BottomDome;
+        params.darkTheme = true;
+        params.dpiScale = 1.0f;
+
+        uint64_t notifyA = 0;
+        uint64_t notifyB = 0;
+        const auto tStart = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count() < 650.0) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.hwnd == wA && msg.message == kMsgLiveA) {
+                    ++notifyA;
+                    if (gA.consumeLiveBackdropFrame()) {
+                        gA.render(params);
+                    }
+                    continue;
+                }
+                if (msg.hwnd == wB && msg.message == kMsgLiveB) {
+                    ++notifyB;
+                    if (gB.consumeLiveBackdropFrame()) {
+                        gB.render(params);
+                    }
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (gA.liveBackdropFrameCount() >= 3 && gB.liveBackdropFrameCount() >= 3) {
+                break;
+            }
+            Sleep(5);
+        }
+        // Final poll in case frame arrived right before loop exit
+        gA.consumeLiveBackdropFrame();
+        gB.consumeLiveBackdropFrame();
+
+        std::printf("  Live WGC glass backdrop (650ms window): A_frames=%llu (notifies=%llu) B_frames=%llu (notifies=%llu)\n",
+            static_cast<unsigned long long>(gA.liveBackdropFrameCount()),
+            static_cast<unsigned long long>(notifyA),
+            static_cast<unsigned long long>(gB.liveBackdropFrameCount()),
+            static_cast<unsigned long long>(notifyB));
+        check(gA.liveBackdropFrameCount() >= 1 && gB.liveBackdropFrameCount() >= 1,
+            "Both shared LiquidGlassSurface instances receive live GPU monitor frames via WGC");
+
+        PreviewPixels pxLive{};
+        check(gA.render(params, &pxLive, true) && pxLive.width == 320 && pxLive.height == 220,
+            "LiquidGlassSurface renders refracted Squircle pixels directly from live GPU backdrop texture");
+        const uint8_t centerA = pxLive.bgra[(110u * 320u + 160u) * 4u + 3u];
+        const uint8_t cornerOutA = pxLive.bgra[(2u * 320u + 2u) * 4u + 3u];
+        check(centerA >= 200 && cornerOutA < 75,
+            "Live GPU backdrop preserves Apple Squircle SDF coverage and smooth exterior alpha");
+
+        // Edge-overhang test: popup overhanging monitor left/top edge (-16, -16) must clamp UV to valid captured subrect
+        gA.setLiveBackdropActive(true, wA, kMsgLiveA, -16, -16, 320, 220);
+        const auto tEdge = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEdge).count() < 160.0) {
+            if (gA.consumeLiveBackdropFrame()) break;
+            Sleep(5);
+        }
+        PreviewPixels pxEdge{};
+        check(gA.render(params, &pxEdge, true) && pxEdge.width == 320 && pxEdge.height == 220,
+            "Edge-overhang live WGC backdrop renders cleanly without UV out-of-bounds crash or empty buffer");
+
+        // Tear down both subscribers -> 0 active WGC sessions
+        gA.setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+        gB.setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+        check(!gA.isLiveBackdropActive() && !gB.isLiveBackdropActive(),
+            "Deactivating live backdrop cleanly releases both subscribers");
+
+        // 10-cycle open/close churn regression
+        HANDLE self = GetCurrentProcess();
+        Sleep(80);
+        DWORD hnd0 = 0;
+        GetProcessHandleCount(self, &hnd0);
+        const DWORD gdi0 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr0 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr0 = countCurrentProcessThreads();
+
+        for (int i = 0; i < 10; ++i) {
+            gA.setLiveBackdropActive(true, wA, kMsgLiveA, 120 + (i % 3) * 16, 120, 320, 220);
+            const auto t0 = std::chrono::steady_clock::now();
+            while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 80.0) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.hwnd == wA && msg.message == kMsgLiveA) {
+                        if (gA.consumeLiveBackdropFrame()) gA.render(params);
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (gA.consumeLiveBackdropFrame()) break;
+                Sleep(4);
+            }
+            gA.setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+        }
+        Sleep(100);
+        DWORD hnd1 = 0;
+        GetProcessHandleCount(self, &hnd1);
+        const DWORD gdi1 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr1 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr1 = countCurrentProcessThreads();
+        std::printf("  Live WGC open/close 10x delta: Thr=%d Hnd=%lld GDI=%lld USER=%lld\n",
+            thr1 - thr0,
+            static_cast<long long>(hnd1) - static_cast<long long>(hnd0),
+            static_cast<long long>(gdi1) - static_cast<long long>(gdi0),
+            static_cast<long long>(usr1) - static_cast<long long>(usr0));
+        check(thr1 - thr0 <= 3, "Live WGC 10x open/close churn leaks <= 3 threads");
+        check(static_cast<long long>(gdi1) - static_cast<long long>(gdi0) <= 4, "Live WGC 10x open/close leaks <= 4 GDI objects");
+        check(static_cast<long long>(usr1) - static_cast<long long>(usr0) <= 4, "Live WGC 10x open/close leaks <= 4 USER objects");
+        check(static_cast<long long>(hnd1) - static_cast<long long>(hnd0) <= 64, "Live WGC 10x open/close handles stay bounded");
+    }
+
+    gB.shutdown();
+    gA.shutdown();
+    if (wB) DestroyWindow(wB);
+    if (wA) DestroyWindow(wA);
+
+    // Verify StripRenderer and LiquidGlassSurface share a single process-wide ID3D11Device,
+    // and SettingsWindow populates its real 5-tab child controls inside WM_CREATE (no blank window).
+    {
+        WNDCLASSEXW swc{};
+        swc.cbSize = sizeof(swc);
+        swc.lpfnWndProc = DefWindowProcW;
+        swc.hInstance = GetModuleHandleW(nullptr);
+        swc.lpszClassName = L"StageDeckSharedDevCheck";
+        RegisterClassExW(&swc);
+        HWND dummyA = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, swc.lpszClassName, L"",
+            WS_POPUP, 0, 0, 128, 128, nullptr, nullptr, swc.hInstance, nullptr);
+        HWND dummyB = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, swc.lpszClassName, L"",
+            WS_POPUP, 0, 0, 128, 128, nullptr, nullptr, swc.hInstance, nullptr);
+        StripRenderer sr;
+        LiquidGlassSurface lg;
+        const bool srOk = dummyA && sr.initialize(dummyA);
+        const bool lgOk = dummyB && lg.init(dummyB);
+        check(srOk && lgOk && sr.device() != nullptr && sr.device() == lg.d3dDevice(),
+            "StripRenderer and LiquidGlassSurface share the exact same ID3D11Device instance");
+        lg.shutdown();
+        if (dummyB) DestroyWindow(dummyB);
+        if (dummyA) DestroyWindow(dummyA);
+
+        SettingsWindow sw;
+        sw.show(stagedeck::config::AppSettings::defaults(), {});
+        HWND tabHw = sw.isOpen() ? FindWindowExW(sw.hwnd(), nullptr, WC_TABCONTROLW, nullptr) : nullptr;
+        const int tabCount = tabHw ? static_cast<int>(SendMessageW(tabHw, TCM_GETITEMCOUNT, 0, 0)) : 0;
+        int childCount = 0;
+        if (sw.isOpen()) {
+            EnumChildWindows(sw.hwnd(), [](HWND, LPARAM lp) -> BOOL {
+                ++(*reinterpret_cast<int*>(lp));
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&childCount));
+        }
+        check(sw.isOpen() && tabHw != nullptr && tabCount == 5 && childCount >= 60,
+            "SettingsWindow populates real 5-tab Win32 child controls on open (never blank)");
+        sw.close();
+    }
+
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1337,6 +1727,8 @@ int main(int argc, char** argv) {
     testAppNameResolutionAndTopBarLiquidGlassPopups();
     testBarHitCoverageLivePresentAndZOrderRegression();
     testRightDockTransparentPillPinnedShortcutsAndFullscreenHide();
+    testResourceLeakAndSharedGpuRegression();
+    testRealTimeWgcLiveBackdropAndOpenCloseLeakRegression();
     std::printf("=== SUMMARY: PASS=%d FAIL=%d ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

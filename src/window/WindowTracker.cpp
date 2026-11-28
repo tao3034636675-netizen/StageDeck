@@ -217,6 +217,8 @@ bool isBuiltinExcludedProcess(const std::wstring& filenameLower) {
         L"tabtip.exe",
         L"sihost.exe",
         L"dwm.exe",
+        L"widgets.exe",
+        L"widgetservice.exe",
     };
     for (const auto* p : kSysProcs) {
         if (filenameLower == p) return true;
@@ -231,6 +233,11 @@ bool isBuiltinExcludedClass(const std::wstring& cls) {
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
         L"NotifyIconOverflowWindow",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"XamlExplorerHostIslandWindow",
+        L"Shell_InputSwitchTopLevelWindow",
+        L"ControlCenterWindow",
+        L"TaskSwitcherWnd",
         L"TaskListThumbnailWnd",
         L"MultitaskingViewFrame",
         L"ForegroundStaging",
@@ -262,17 +269,30 @@ bool checkFullscreenCoverage(HWND hwnd, const RECT& frameRect, DWORD style) {
         frameRect.bottom >= mi.rcMonitor.bottom;
     if (!coversMonitor) return false;
 
-    // A normal maximized desktop app has WS_CAPTION + IsZoomed; exclusive/borderless games lack caption or are unzoomed.
-    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
-    if (!hasCaption || !IsZoomed(hwnd)) {
-        return true;
-    }
-
     QUERY_USER_NOTIFICATION_STATE quns{};
     if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
         if (quns == QUNS_RUNNING_D3D_FULL_SCREEN && GetForegroundWindow() == hwnd) {
             return true;
         }
+    }
+
+    const bool zoomed = (IsZoomed(hwnd) != FALSE);
+    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    const bool workSmallerThanMonitor =
+        (mi.rcWork.left > mi.rcMonitor.left) ||
+        (mi.rcWork.top > mi.rcMonitor.top) ||
+        (mi.rcWork.right < mi.rcMonitor.right) ||
+        (mi.rcWork.bottom < mi.rcMonitor.bottom);
+
+    if (!zoomed) {
+        return true;
+    }
+    // Maximized window on a monitor with auto-hide taskbar or no taskbar (rcWork == rcMonitor):
+    // frameless apps (WeChat/QQ/Electron) lack WS_CAPTION but still keep WS_SYSMENU/WS_THICKFRAME/WS_MINIMIZEBOX.
+    if (!hasCaption) {
+        if (workSmallerThanMonitor) return true;
+        const bool looksLikeNormalApp = (style & (WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME)) != 0;
+        return !looksLikeNormalApp;
     }
     return false;
 }
@@ -389,9 +409,18 @@ WindowEvaluation WindowTracker::inspectWindow(HWND hwnd) const {
         return ev;
     }
 
-    // Section 2.3: reject tool windows unless WS_EX_APPWINDOW is explicitly set.
+    // Section 2.3: reject tool windows and non-activating overlays/IMEs unless WS_EX_APPWINDOW is explicitly set.
     if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) {
         ev.rejectReason = "tool window";
+        return ev;
+    }
+    if ((exStyle & WS_EX_NOACTIVATE) && !(exStyle & WS_EX_APPWINDOW)) {
+        ev.rejectReason = "non-activating overlay";
+        return ev;
+    }
+    // Exclude always-on-top overlays (PiP, Snipaste, pinned tools) during normal wildcard/process staging.
+    if ((exStyle & WS_EX_TOPMOST) && config_.allowedPids.empty() && config_.allowedHwnds.empty()) {
+        ev.rejectReason = "topmost overlay";
         return ev;
     }
 
@@ -409,7 +438,26 @@ WindowEvaluation WindowTracker::inspectWindow(HWND hwnd) const {
         return ev;
     }
 
+    // For UWP ApplicationFrameWindow, reject ghost frames without a CoreWindow child and resolve
+    // the real child CoreWindow process for allow/exclude matching while keeping the frame HWND/PID.
     ProcessInfo proc = lookupProcess(pid);
+    if (className == L"ApplicationFrameWindow") {
+        HWND coreChild = FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+        if (!coreChild) {
+            ev.rejectReason = "uwp frame without corewindow";
+            return ev;
+        }
+        DWORD corePid = 0;
+        GetWindowThreadProcessId(coreChild, &corePid);
+        if (corePid != 0 && corePid != pid) {
+            ProcessInfo coreProc = lookupProcess(corePid);
+            if (!coreProc.fileLower.empty()) {
+                proc.path = std::move(coreProc.path);
+                proc.fileLower = std::move(coreProc.fileLower);
+                proc.elevated = proc.elevated || coreProc.elevated;
+            }
+        }
+    }
     std::wstring procPath = std::move(proc.path);
     const std::wstring& procFileLower = proc.fileLower;
     if (needsProcAllowCheck && (procFileLower.empty() || !matchesAllowedProcessName(config_, procFileLower))) {
@@ -741,9 +789,12 @@ void WindowTracker::evaluateAndDispatch(
             removeTracked();
             if (!recycled) return;
         } else if (isStowed(hwnd)) {
-            // Location/style events here are our own doing. Foreground changes and the program hiding itself are not.
+            // Location/style events here are our own doing. Foreground changes, external minimize, and self-hiding are not.
             if (!IsWindowVisible(hwnd)) {
                 removeTracked();
+            } else if (isMinimizeEvent || IsIconic(hwnd)) {
+                const WindowItem item = existing->second;
+                emit(TrackerEventKind::Minimized, item);
             } else if (isForeground) {
                 const WindowItem item = existing->second;
                 emit(TrackerEventKind::ForegroundChanged, item);
@@ -797,7 +848,9 @@ void WindowTracker::evaluateAndDispatch(
             const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if ((style & WS_CHILD) || GetWindow(hwnd, GW_OWNER) != nullptr ||
-                ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW))) {
+                ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) ||
+                ((exStyle & WS_EX_NOACTIVATE) && !(exStyle & WS_EX_APPWINDOW)) ||
+                ((exStyle & WS_EX_TOPMOST) && config_.allowedPids.empty() && config_.allowedHwnds.empty())) {
                 removeTracked();
                 return;
             }

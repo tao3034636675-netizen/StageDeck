@@ -80,9 +80,18 @@ private:
     void refreshTargetDirectory();
 
     void ensureLayoutsAndBackdrops(bool recaptureFolderBg, bool recapturePillBg, bool recaptureZoomBg = false);
+    void syncFolderLiveBackdrop(bool enable);
     void syncPacer(double nowMs);
     void onAnimTick(double nowMs);
     void renderPillFrame(const core::RightDockSnapshot& snap, PreviewPixels* outTestPixels = nullptr);
+    void drawFolderUiContents(
+        ID2D1RenderTarget* rt,
+        ID2D1DeviceContext* dc,
+        std::unordered_map<std::wstring, GlassCachedBitmap>& bmpCache,
+        const core::RightDockSnapshot& snap,
+        float offsetX,
+        float offsetY,
+        float opacityMul);
     void renderFolderUiTexture(const core::RightDockSnapshot& snap);
     void renderFolderFrame(const core::RightDockSnapshot& snap, PreviewPixels* outTestPixels = nullptr);
     void renderWeChatZoomFrame(const core::RightDockSnapshot& snap);
@@ -129,6 +138,8 @@ private:
     RECT workAreaRect_{};
     float dpiScale_ = 1.0f;
     bool allowCapture_ = false;
+    bool folderExcludeFromCaptureOk_ = false;
+    bool folderLiveBackdropOn_ = false;
     bool darkWallpaper_ = true;
     bool testExternalItems_ = false;
     bool testIsolateExternal_ = false;

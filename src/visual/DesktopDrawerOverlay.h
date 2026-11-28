@@ -71,7 +71,16 @@ private:
     void stopWatcherThread();
     void applyPendingItems();
     void ensureWindowLayoutAndBackdrop(bool recaptureBackdrop);
+    void syncLiveBackdrop(bool enable);
     void onAnimTick(double nowMs);
+    void drawDrawerUiContents(
+        ID2D1RenderTarget* rt,
+        ID2D1DeviceContext* dc,
+        std::unordered_map<std::wstring, GlassCachedBitmap>& bmpCache,
+        const core::DrawerVisualSnapshot& snap,
+        float offsetX,
+        float offsetY,
+        float opacityMul);
     void renderUiTexture();
     void renderFrame(const core::DrawerVisualSnapshot& snap, PreviewPixels* outTestPixels = nullptr);
     void renderPillContent(const core::DrawerVisualSnapshot& snap);
@@ -89,6 +98,8 @@ private:
     RECT workAreaRect_{};
     float dpiScale_ = 1.0f;
     bool allowCapture_ = false;
+    bool drawerExcludeFromCaptureOk_ = false;
+    bool liveBackdropOn_ = false;
     bool darkWallpaper_ = true;
     bool testExternalItems_ = false;
     bool menuOpen_ = false;
@@ -98,6 +109,7 @@ private:
     bool uiDirty_ = true;
     bool glintDirty_ = false;
     bool drawerPressed_ = false;
+    bool pillPressed_ = false;
     bool lastSheetShown_ = false;
     bool lastPillShown_ = false;
 

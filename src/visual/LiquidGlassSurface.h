@@ -103,7 +103,7 @@ public:
 
     bool initialized() const noexcept { return initialized_; }
     bool hasGpuPipeline() const noexcept { return gpuReady_; }
-    bool isGpuActive() const noexcept { return gpuReady_ && swapChain_ != nullptr; }
+    bool isGpuActive() const noexcept { return gpuReady_ && swapChain_ != nullptr && rtv_ != nullptr; }
 
     bool ensureSwapChainSize(int w, int h);
     bool ensureUiTextureSize(int w, int h);
@@ -114,6 +114,14 @@ public:
     void captureScreenRectAsBg(int sx, int sy, int w, int h, bool forceSyntheticIfBlack = false);
     bool hasCapturedBgForSize(int w, int h) const noexcept { return bgSrv_ != nullptr && bgW_ == w && bgH_ == h; }
 
+    // Real-time GPU-to-GPU monitor backdrop via Windows.Graphics.Capture (shared per HMONITOR,
+    // verified WDA_EXCLUDEFROMCAPTURE & borderless capture, zero CPU readback, torn down cleanly
+    // when all glass surfaces close so idle MPO/DirectFlip & CPU cost stay 0%).
+    void setLiveBackdropActive(bool active, HWND notifyHwnd, UINT notifyMsg, int screenX, int screenY, int w, int h);
+    bool consumeLiveBackdropFrame();
+    bool isLiveBackdropActive() const noexcept { return liveActive_; }
+    uint64_t liveBackdropFrameCount() const noexcept { return liveFramesConsumed_; }
+
     ID2D1DeviceContext* beginUiDraw();
     void endUiDraw();
 
@@ -123,6 +131,15 @@ public:
         const DesktopBridgeRecord& rec);
     std::unordered_map<std::wstring, GlassCachedBitmap>& gpuBmpCache() noexcept { return gpuBmpCache_; }
     static void pruneBitmapCache(std::unordered_map<std::wstring, GlassCachedBitmap>& cache);
+
+    // Shares the process-wide multithreaded BGRA D3D11 device with StripRenderer/CaptureService/FlightOverlay
+    // so StageDeck runs on a single GPU device instead of spinning up duplicate driver threads & heaps.
+    struct SharedD3D11Handle {
+        std::shared_ptr<void> keepAlive;
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    };
+    static bool acquireSharedD3D11(SharedD3D11Handle& out);
 
     bool render(
         const LiquidGlassFrameParams& params,
@@ -140,8 +157,11 @@ public:
 private:
     struct SharedGpuResources;
     static std::shared_ptr<SharedGpuResources> acquireSharedGpuResources();
+    bool ensureBgTextureSize(int w, int h);
+    void trimGpuResources() const noexcept;
     std::shared_ptr<SharedGpuResources> shared_;
 
+    HWND targetHwnd_ = nullptr;
     bool initialized_ = false;
     bool gpuReady_ = false;
 
@@ -166,6 +186,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> bgSrv_;
     int bgW_ = 0;
     int bgH_ = 0;
+    float bgValidMinU_ = 0.0f;
+    float bgValidMinV_ = 0.0f;
+    float bgValidMaxU_ = 1.0f;
+    float bgValidMaxV_ = 1.0f;
     std::vector<uint8_t> captureBuf_;
     HDC bgScratchDc_ = nullptr;
     HBITMAP bgScratchHbm_ = nullptr;
@@ -173,6 +197,18 @@ private:
     void* bgScratchBits_ = nullptr;
     int bgScratchW_ = 0;
     int bgScratchH_ = 0;
+
+    bool liveActive_ = false;
+    uint64_t liveSubId_ = 0;
+    HMONITOR liveMon_ = nullptr;
+    HWND liveNotifyHwnd_ = nullptr;
+    UINT liveNotifyMsg_ = 0;
+    int liveX_ = 0;
+    int liveY_ = 0;
+    int liveW_ = 0;
+    int liveH_ = 0;
+    uint64_t lastLiveSeq_ = 0;
+    uint64_t liveFramesConsumed_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> uiTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiSrv_;

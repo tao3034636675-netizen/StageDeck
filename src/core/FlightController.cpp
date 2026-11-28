@@ -346,6 +346,12 @@ FlightTickEvents FlightController::tick(double nowMs, uint64_t currentDwmFlushCo
             it->pivotOffsetX.isActive() || it->progress.isActive() || (nowMs < it->startTimeMs);
 
         if (it->stage == FlightTrackStage::Flying && !moving) {
+            if (it->transactionId != latestTransactionId_) {
+                // Superseded incoming track that was never restored: prune so it cannot pin isAnimating() forever.
+                ev.visualChanged = true;
+                it = tracks_.erase(it);
+                continue;
+            }
             if (!it->restoreRequested) {
                 it->restoreRequested = true;
                 ev.incomingReadyToRestore.push_back(FlightHandoffRequest{

@@ -1,3 +1,4 @@
+#include "app/PendingHandoff.h"
 #include "common/AppSettings.h"
 #include "common/MotionTokens.h"
 #include "core/AppleSquircle.h"
@@ -939,6 +940,176 @@ void testOptimizationRegressions() {
               spec.vk == VK_PAUSE &&
               formatHotkeySpec(spec) == L"Ctrl+Alt+Pause",
             "parseHotkeySpec and formatHotkeySpec round-trip Ctrl+Alt+Pause");
+    }
+
+    // 9. AppSettings strips UTF-8 BOM cleanly (Notepad / PowerShell saved settings.json)
+    {
+        AppSettings s = AppSettings::defaults();
+        s.maxVisibleCards = 5;
+        std::string json;
+        check(serializeSettingsJson(s, json), "serializeSettingsJson succeeds before BOM test");
+        const std::string withBom = std::string("\xEF\xBB\xBF") + json;
+        AppSettings loaded{};
+        std::string err;
+        check(deserializeSettingsJson(withBom, loaded, &err) && loaded.maxVisibleCards == 5,
+            "deserializeSettingsJson strips UTF-8 BOM cleanly");
+    }
+
+    // 10. DragController vertical Y-bounds check prevents multi-monitor stacked false strip-zone entry
+    {
+        DragController dc;
+        DragControllerConfig dcfg{};
+        dcfg.screenWidthPx = 1920;
+        dcfg.screenHeightPx = 1080;
+        dcfg.dpiScale = 1.0f;
+        dcfg.layout.stripZoneWidthDip = 320.0f;
+        dc.setConfig(dcfg);
+        DragStartSpec spec{};
+        spec.hwnd = 100;
+        spec.sourceGroupId = 1;
+        spec.startWindowRect = RectF{ 500.0f, 200.0f, 1300.0f, 800.0f };
+        spec.grabCursorX = 900.0f;
+        spec.grabCursorY = 500.0f;
+        spec.stdCardRect = RectF{ 24.0f, 120.0f, 240.0f, 260.0f };
+        dc.beginDrag(spec, 80.0);
+        dc.updateDragMove(120.0f, -150.0f, std::nullopt, 100.0);
+        check(dc.phase() == DragPhase::DraggingOutside,
+            "DragController rejects negative Y (monitor stacked above) from entering strip zone");
+        dc.updateDragMove(120.0f, 1250.0f, std::nullopt, 120.0);
+        check(dc.phase() == DragPhase::DraggingOutside,
+            "DragController rejects Y >= screenHeightPx (monitor stacked below) from entering strip zone");
+        dc.updateDragMove(120.0f, 190.0f, stagedeck::GroupId{ 2 }, 140.0);
+        check(dc.phase() == DragPhase::DraggingInZone && dc.inStripZone(),
+            "DragController enters DraggingInZone when pointer is within vertical monitor bounds");
+        dc.cancelDrag(160.0);
+    }
+
+    // 11. StripController DesktopOnly onDragEnd, setTargetScroll, and reducedMotion toggle during Tilted
+    {
+        StripController sc;
+        StripControllerConfig scfg{};
+        scfg.mode = StripDisplayMode::DesktopOnly;
+        sc.setConfig(scfg, 0.0);
+        sc.setDisplayMetrics(1080, 1.0f, 1920);
+        sc.setGroups({ 1, 2, 3, 4, 5, 6, 7, 8 }, 10.0);
+        sc.setDesktopVisibleContext(true, 20.0);
+        for (int i = 0; i < 40; ++i) sc.tick(30.0 + i * 16.0);
+        check(sc.isVisible(), "StripController DesktopOnly visible on empty desktop");
+        sc.onDragEnterStripZone(120.0f, 300.0f, 700.0);
+        sc.onDragEnd(900.0f, 300.0f, 800.0);
+        check(sc.isVisible() && sc.state() != StripAnimState::Hidden && sc.state() != StripAnimState::SlidingOut,
+            "StripController DesktopOnly keeps strip visible on onDragEnd while desktop context is active");
+
+        sc.setTargetScroll(3, 850.0, false);
+        check(sc.targetScroll() == 3, "StripController::setTargetScroll updates target scroll immediately");
+
+        scfg.mode = StripDisplayMode::AutoHide;
+        scfg.motion.leaveHoldDelayMs = 500.0f;
+        scfg.reducedMotion = false;
+        sc.setConfig(scfg, 900.0);
+        sc.onPointerMove(1.0f, 300.0f, 910.0);
+        for (int i = 0; i < 40; ++i) sc.tick(920.0 + i * 16.0);
+        sc.onPointerMove(900.0f, 300.0f, 1600.0);
+        for (int i = 0; i < 10; ++i) sc.tick(1610.0 + i * 16.0);
+        scfg.reducedMotion = true;
+        sc.setConfig(scfg, 1800.0);
+        check(sc.state() == StripAnimState::Hidden,
+            "StripController collapses cleanly to Hidden when reducedMotion is enabled during Tilting/ShownTilted");
+    }
+
+    // 12. PendingHandoff custom timeoutSec supports slow animationSpeed without premature 1s expiry
+    {
+        stagedeck::app::PendingHandoff ph;
+        stagedeck::win::WindowJournalEntry e{};
+        e.hwnd = 0x1234;
+        e.pid = 42;
+        e.threadId = 43;
+        e.processCreateTime = 1000;
+        e.className = L"TestWnd";
+        const int64_t freq = 1000;
+        check(ph.begin(e, 7, 10000, freq, 50, 2.5), "PendingHandoff accepts 2.5s timeoutSec");
+        check(!ph.expired(11500), "PendingHandoff stays active at 1.5s when timeoutSec=2.5s");
+        check(ph.expired(12500), "PendingHandoff expires cleanly at 2.5s");
+    }
+
+    // 13. FlightController prunes superseded Incoming transactions so isAnimating does not pin true
+    {
+        FlightController fc;
+        FlightWindowSpec p1{};
+        p1.hwnd = 10;
+        p1.groupId = 1;
+        p1.startRect = RectF{ 20.0f, 100.0f, 220.0f, 240.0f };
+        p1.destRect = RectF{ 400.0f, 100.0f, 1200.0f, 800.0f };
+        fc.startTransition(1, 100.0, { p1 }, {});
+        FlightWindowSpec p2 = p1;
+        p2.hwnd = 20;
+        p2.groupId = 2;
+        fc.startTransition(2, 160.0, { p2 }, {});
+        uint64_t flush = 1;
+        for (double t = 176.0; t <= 900.0; t += 16.0) {
+            const auto ev = fc.tick(t, ++flush);
+            for (const auto& landed : ev.incomingReadyToRestore) {
+                fc.markIncomingRestored(landed.hwnd, landed.transactionId, flush);
+            }
+        }
+        check(!fc.isAnimating(), "FlightController prunes superseded Incoming transaction and clears isAnimating()");
+    }
+
+    // 14. RightDockController restores WeChat Expanded state after fullscreen exit & read-only hitTestFolderTileLocal
+    {
+        RightDockController dock;
+        RightDockConfig cfg{};
+        cfg.enabled = true;
+        dock.setConfig(cfg, RectF{ 0, 0, 1920, 1080 }, RectF{ 0, 0, 1920, 1032 }, 1.5f);
+        dock.markWeChatLiveWindowReady(true);
+        dock.setWeChatOpen(true, 100.0);
+        for (double t = 116.0; t <= 900.0; t += 16.0) dock.tick(t);
+        check(dock.buildSnapshot().wechatState == RightWeChatAnimState::Expanded,
+            "RightDockController WeChat reaches Expanded before fullscreen");
+        dock.setFullscreenHidden(true, 1000.0);
+        check(dock.buildSnapshot().wechatState == RightWeChatAnimState::Collapsed,
+            "RightDockController collapses WeChat during fullscreen");
+        dock.setFullscreenHidden(false, 1500.0);
+        check(dock.buildSnapshot().wechatState == RightWeChatAnimState::Expanded,
+            "RightDockController restores WeChat Expanded state after fullscreen exit");
+
+        std::vector<DesktopDrawerItem> items(2);
+        items[0].id = L"a"; items[0].displayName = L"a.png";
+        items[1].id = L"b"; items[1].displayName = L"b.png";
+        dock.setFolderItems(items);
+        dock.setFolderOpen(true, 1600.0);
+        for (double t = 1616.0; t <= 2800.0; t += 16.0) dock.tick(t);
+        const auto sOpen = dock.buildSnapshot();
+        const RectF& r0 = sOpen.tiles[0].tileRectLocal;
+        const int hit0 = dock.hitTestFolderTileLocal(0.5f * (r0.left + r0.right), 0.5f * (r0.top + r0.bottom));
+        check(hit0 == 0 && dock.buildSnapshot().folderState == RightFolderAnimState::Open,
+            "RightDockController::hitTestFolderTileLocal is read-only and hits tile 0 cleanly");
+    }
+
+    // 15. TopBarController narrow-screen left/right clamping & small-screen popup height clamping
+    {
+        TopBarController tb;
+        TopBarConfig cfg{};
+        tb.setConfig(cfg, 800.0f, 600.0f, 1.5f);
+        tb.setForegroundContext(false, L"VeryLongApplicationNameThatMustNotOverlapRightIcons", false);
+        check(!tb.leftItems().empty() && !tb.rightItems().empty() &&
+              tb.leftItems().back().rect.right <= tb.rightItems().front().rect.left,
+            "TopBarController clamps ActiveAppName so left items never collide with right items on narrow screens");
+
+        TopBarMetrics m = tb.metrics();
+        for (int i = 0; i < 4; ++i) {
+            m.audioOutputDevices.push_back(TopBarAudioDevice{ L"o" + std::to_wstring(i), L"Out " + std::to_wstring(i), i == 0 });
+            m.audioInputDevices.push_back(TopBarAudioDevice{ L"i" + std::to_wstring(i), L"In " + std::to_wstring(i), i == 0 });
+        }
+        tb.setMetrics(m);
+        for (const auto& it : tb.rightItems()) {
+            if (it.id == TopBarHitId::VolumeMenu) {
+                tb.onMouseClick(0.5f * (it.rect.left + it.rect.right), 0.5f * (it.rect.top + it.rect.bottom));
+                break;
+            }
+        }
+        check(tb.openPopup() == TopBarPopupKind::VolumeMenu && tb.popupLayout().bounds.bottom <= 600.0f,
+            "TopBarController clamps tall VolumeMenu popup cleanly within 600px screen height");
     }
 }
 

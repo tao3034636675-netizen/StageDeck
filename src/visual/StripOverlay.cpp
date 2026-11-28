@@ -240,7 +240,7 @@ void StripFramePacer::threadMain(HANDLE ready) {
             }
             // In isolated headless desktops DwmFlush may return immediately; avoid spinning CPU while keeping stop() wakeable.
             if (FAILED(hr) || fastFlushStreak >= 2) {
-                WaitForSingleObject(wakeEvent_, 6);
+                WaitForSingleObject(wakeEvent_, 10);
                 if (stopRequested_.load(std::memory_order_acquire)) break;
             }
             if (!animating_.load(std::memory_order_acquire)) {
@@ -1369,11 +1369,27 @@ void StripOverlay::onPointerMessage() {
 }
 
 void StripOverlay::onWheelMessage() {
+    const int prevScroll = controller_.targetScroll();
     const int notches = inputGate_.wheelToApply();
     if (notches != 0) controller_.onWheel(notches, clockNow());
     inputGate_.wheelApplied(notches);
     publishInput();
+    if (controller_.targetScroll() != prevScroll && scrollChangedCallback_) {
+        scrollChangedCallback_(controller_.targetScroll());
+    }
     if (notches != 0) syncAfterInput();
+}
+
+void StripOverlay::setScrollChangedCallback(std::function<void(int)> cb) {
+    scrollChangedCallback_ = std::move(cb);
+}
+
+void StripOverlay::setTargetScroll(int target, bool animate) {
+    if (!hwnd_) return;
+    if (controller_.setTargetScroll(target, clockNow(), animate)) {
+        publishInput();
+        syncAfterInput();
+    }
 }
 
 void StripOverlay::onDesktopClickMessage() {
@@ -1560,9 +1576,10 @@ LRESULT CALLBACK StripOverlay::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case kMsgCaptureDirty: {
-        const bool frameUpdated = captures_ ? captures_->update(&updatedCaptureHwnds_) : false;
+        bool sourcesChanged = false;
+        const bool frameUpdated = captures_ ? captures_->update(&updatedCaptureHwnds_, &sourcesChanged) : false;
         if (frameUpdated) {
-            bool affectsVisibleStrip = updatedCaptureHwnds_.empty(); // sourcesChanged flag with no specific HWND
+            bool affectsVisibleStrip = sourcesChanged;
             if (!affectsVisibleStrip && controller_.isVisible()) {
                 for (HWND hw : updatedCaptureHwnds_) {
                     if (visibleStripHwnds_.contains(hw)) {
@@ -1637,6 +1654,15 @@ LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_NCHITTEST: {
+        if (cardPress_.active) return HTCLIENT;
+        const int sx = static_cast<int>(static_cast<short>(LOWORD(lp)));
+        const int sy = static_cast<int>(static_cast<short>(HIWORD(lp)));
+        if (!hitTestCardAtScreenPoint(sx, sy).has_value()) {
+            return HTTRANSPARENT;
+        }
+        return HTCLIENT;
+    }
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_LBUTTONDOWN:
@@ -1680,7 +1706,8 @@ LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerCardLongPress) {
             KillTimer(hwnd_, kTimerCardLongPress);
-            if (cardPress_.active && !cardPress_.dragStarted && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+            const int primaryBtnVk = (GetSystemMetrics(SM_SWAPBUTTON) != 0) ? VK_RBUTTON : VK_LBUTTON;
+            if (cardPress_.active && !cardPress_.dragStarted && (GetAsyncKeyState(primaryBtnVk) & 0x8000) != 0) {
                 POINT pt{};
                 if (!GetCursorPos(&pt)) pt = cardPress_.downScreen;
                 cardPress_.dragStarted = true;

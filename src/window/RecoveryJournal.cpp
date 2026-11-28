@@ -588,6 +588,10 @@ RestoreResult finishRestore(const FinishInput& in, const safe::CallContext& ctx)
         if ((ex & in.clearBits) != 0) {
             writeExStyle(hwnd, ex & ~in.clearBits);
             if (ctx.cancelled.load()) return res;
+            // Notify DWM / window frame that extended style bits changed (prevents stale hit-test / blank Chromium frames).
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
             RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
         if (!safe::readExStyle(hwnd, ex)) {

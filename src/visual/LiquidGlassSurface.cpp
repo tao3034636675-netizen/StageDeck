@@ -5,16 +5,31 @@
 
 #include <d3d10_1.h>
 #include <d3dcompiler.h>
+#include <dxgi1_3.h>
+#include <roapi.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <utility>
 
 namespace stagedeck::visual {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+namespace capture = winrt::Windows::Graphics::Capture;
+namespace directx = winrt::Windows::Graphics::DirectX;
+namespace direct3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 constexpr float kPi = 3.14159265358979323846f;
 
 constexpr char kSharedLiquidGlassShader[] = R"(
@@ -43,6 +58,7 @@ cbuffer LiquidGlassCB : register(b0) {
     float  hasFgTex;
     float  fgAlpha;
     float3 pad0;
+    float4 bgValidUvBounds;
 };
 
 struct Vertex {
@@ -201,9 +217,9 @@ float4 PSMain(Vertex v) : SV_TARGET {
     if (hasBgTex > 0.5) {
         float disp = 0.07 + 0.25 * ((tBevel > 1e-4) ? safePow(tBevel, 1.45) : 0.0);
         float2 invCanvas = 1.0 / canvasPx;
-        float2 uvR = saturate((v.posPx + bendPx * (1.0 + disp)) * invCanvas);
-        float2 uvG = saturate((v.posPx + bendPx) * invCanvas);
-        float2 uvB = saturate((v.posPx + bendPx * (1.0 - disp)) * invCanvas);
+        float2 uvR = clamp((v.posPx + bendPx * (1.0 + disp)) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
+        float2 uvG = clamp((v.posPx + bendPx) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
+        float2 uvB = clamp((v.posPx + bendPx * (1.0 - disp)) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
         refrBg.r = bgTex.SampleLevel(linClamp, uvR, 0.0).r;
         refrBg.g = bgTex.SampleLevel(linClamp, uvG, 0.0).g;
         refrBg.b = bgTex.SampleLevel(linClamp, uvB, 0.0).b;
@@ -303,8 +319,12 @@ struct alignas(16) SharedGlassConstants {
     float hasFgTex;
     float fgAlpha;
     float pad0[3];
+    float bgValidMinU;
+    float bgValidMinV;
+    float bgValidMaxU;
+    float bgValidMaxV;
 };
-static_assert(sizeof(SharedGlassConstants) == 128);
+static_assert(sizeof(SharedGlassConstants) == 144);
 
 } // namespace
 
@@ -334,6 +354,170 @@ void GlassDibSurface::copyToDibBits() const {
 }
 
 struct LiquidGlassSurface::SharedGpuResources {
+    struct LiveSubscriber {
+        uint64_t id = 0;
+        HWND notifyHwnd = nullptr;
+        UINT notifyMsg = 0;
+        std::atomic<bool> notified{ false };
+    };
+
+    struct LivePendingState {
+        std::mutex mu;
+        capture::Direct3D11CaptureFrame frame{ nullptr };
+        bool stopped = false;
+        bool closedByOs = false;
+        bool recreating = false;
+        std::vector<std::shared_ptr<LiveSubscriber>> subscribers;
+    };
+
+    struct LiveMonitorSession {
+        std::mutex sessionMu;
+        HMONITOR monitor = nullptr;
+        RECT monitorRect{};
+        capture::GraphicsCaptureItem item{ nullptr };
+        capture::Direct3D11CaptureFramePool pool{ nullptr };
+        capture::GraphicsCaptureSession session{ nullptr };
+        winrt::event_token frameToken{};
+        winrt::event_token closedToken{};
+        bool subscribed = false;
+        bool closedSubscribed = false;
+        winrt::Windows::Graphics::SizeInt32 size{};
+        std::shared_ptr<LivePendingState> pending;
+
+        ComPtr<ID3D11Texture2D> monitorTex;
+        int monTexW = 0;
+        int monTexH = 0;
+        uint64_t frameSeq = 0;
+        uint64_t activeSessionFrames = 0;
+
+        ~LiveMonitorSession() { stop(); }
+
+        void stop() noexcept {
+            std::lock_guard<std::mutex> slk(sessionMu);
+            if (pending) {
+                std::lock_guard<std::mutex> lk(pending->mu);
+                pending->stopped = true;
+                try { if (pending->frame) pending->frame.Close(); } catch (...) {}
+                pending->frame = nullptr;
+                pending->subscribers.clear();
+            }
+            try { if (item && closedSubscribed) item.Closed(closedToken); } catch (...) {}
+            closedSubscribed = false;
+            try { if (pool && subscribed) pool.FrameArrived(frameToken); } catch (...) {}
+            subscribed = false;
+            try { if (session) session.Close(); } catch (...) {}
+            try {
+                if (pool) {
+                    while (auto f = pool.TryGetNextFrame()) f.Close();
+                    pool.Close();
+                }
+            } catch (...) {}
+            session = nullptr;
+            pool = nullptr;
+            item = nullptr;
+            monitorTex.Reset();
+            monTexW = monTexH = 0;
+            frameSeq = 0;
+            activeSessionFrames = 0;
+        }
+
+        bool start(const direct3d::IDirect3DDevice& rtDev, HMONITOR mon) {
+            std::lock_guard<std::mutex> slk(sessionMu);
+            monitor = mon;
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(mon, &mi)) return false;
+            monitorRect = mi.rcMonitor;
+
+            try {
+                auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+                capture::GraphicsCaptureItem capItem{ nullptr };
+                winrt::check_hresult(factory->CreateForMonitor(
+                    mon,
+                    winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                    winrt::put_abi(capItem)));
+                size = capItem.Size();
+                if (size.Width <= 0 || size.Height <= 0) return false;
+
+                pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    rtDev, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
+                session = pool.CreateCaptureSession(capItem);
+                // Require borderless capture so we NEVER leave a yellow WGC capture border around the user's monitor.
+                bool borderDisabled = false;
+                try {
+                    session.IsBorderRequired(false);
+                    borderDisabled = !session.IsBorderRequired();
+                } catch (...) {
+                    borderDisabled = false;
+                }
+                if (!borderDisabled) {
+                    try { session.Close(); } catch (...) {}
+                    try { pool.Close(); } catch (...) {}
+                    session = nullptr;
+                    pool = nullptr;
+                    return false;
+                }
+                try { session.IsCursorCaptureEnabled(false); } catch (...) {}
+                try { session.MinUpdateInterval(std::chrono::microseconds(16667)); } catch (...) {}
+                try { session.DirtyRegionMode(capture::GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {}
+
+                item = std::move(capItem);
+                pending = std::make_shared<LivePendingState>();
+                const auto state = pending;
+                closedToken = item.Closed([state](const auto&, const auto&) {
+                    std::lock_guard<std::mutex> lk(state->mu);
+                    state->closedByOs = true;
+                });
+                closedSubscribed = true;
+
+                frameToken = pool.FrameArrived([state](const auto& sender, const auto&) {
+                    try {
+                        auto next = sender.TryGetNextFrame();
+                        if (!next) return;
+                        std::vector<std::shared_ptr<LiveSubscriber>> toPost;
+                        {
+                            std::lock_guard<std::mutex> lk(state->mu);
+                            if (state->stopped || state->closedByOs || state->recreating) {
+                                next.Close();
+                                return;
+                            }
+                            if (state->frame) state->frame.Close();
+                            state->frame = std::move(next);
+                            toPost.reserve(state->subscribers.size());
+                            for (const auto& sub : state->subscribers) {
+                                if (sub && sub->notifyHwnd && sub->notifyMsg != 0) {
+                                    if (!sub->notified.exchange(true, std::memory_order_acq_rel)) {
+                                        toPost.push_back(sub);
+                                    }
+                                }
+                            }
+                        }
+                        for (const auto& sub : toPost) {
+                            if (!IsWindow(sub->notifyHwnd) || !PostMessageW(sub->notifyHwnd, sub->notifyMsg, 0, 0)) {
+                                sub->notified.store(false, std::memory_order_release);
+                            }
+                        }
+                    } catch (...) {}
+                });
+                subscribed = true;
+                activeSessionFrames = 0;
+                session.StartCapture();
+                return true;
+            } catch (...) {
+                try { if (item && closedSubscribed) item.Closed(closedToken); } catch (...) {}
+                closedSubscribed = false;
+                try { if (pool && subscribed) pool.FrameArrived(frameToken); } catch (...) {}
+                subscribed = false;
+                try { if (session) session.Close(); } catch (...) {}
+                try { if (pool) pool.Close(); } catch (...) {}
+                session = nullptr;
+                pool = nullptr;
+                item = nullptr;
+                return false;
+            }
+        }
+    };
+
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IDWriteFactory> dwrite;
     ComPtr<ID2D1Factory1> d2dFactory;
@@ -351,6 +535,290 @@ struct LiquidGlassSurface::SharedGpuResources {
     ComPtr<ID3D11BlendState> blendOpaque;
     ComPtr<ID3D11RasterizerState> rasterizer;
     bool gpuPipelineReady = false;
+
+    // Shared real-time WGC monitor capture state (lazy-initialized on first open glass surface,
+    // and truly torn down when the last subscriber closes so MPO/DirectFlip & idle GPU stay 100% untouched).
+    std::mutex liveMu;
+    bool roInitialized = false;
+    DWORD roInitThreadId = 0;
+    direct3d::IDirect3DDevice rtDevice{ nullptr };
+    uint64_t nextLiveSubId = 1;
+    std::map<HMONITOR, std::shared_ptr<LiveMonitorSession>> liveMonitors;
+
+    bool ensureWinRtDeviceLocked() {
+        if (rtDevice) return true;
+        if (!d3dDevice) return false;
+        if (!roInitialized) {
+            const HRESULT roHr = RoInitialize(RO_INIT_SINGLETHREADED);
+            if (roHr == S_OK || roHr == S_FALSE) {
+                roInitialized = true;
+                roInitThreadId = GetCurrentThreadId();
+            } else if (roHr != RPC_E_CHANGED_MODE) {
+                return false;
+            }
+        }
+        ComPtr<IDXGIDevice> dxgi;
+        if (FAILED(d3dDevice.As(&dxgi)) || !dxgi) return false;
+        ComPtr<IInspectable> insp;
+        if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), &insp)) || !insp) return false;
+        winrt::copy_from_abi(rtDevice, insp.Get());
+        return static_cast<bool>(rtDevice);
+    }
+
+    uint64_t subscribeLiveMonitor(HMONITOR mon, HWND notifyHwnd, UINT notifyMsg) {
+        if (!gpuPipelineReady || !d3dDevice || !mon) return 0;
+        std::lock_guard<std::mutex> lk(liveMu);
+        if (!ensureWinRtDeviceLocked()) return 0;
+
+        std::shared_ptr<LiveMonitorSession> sess;
+        auto it = liveMonitors.find(mon);
+        if (it != liveMonitors.end() && it->second && it->second->pending) {
+            bool closed = false;
+            {
+                std::lock_guard<std::mutex> plk(it->second->pending->mu);
+                closed = it->second->pending->closedByOs || it->second->pending->stopped;
+            }
+            if (closed) {
+                it->second->stop();
+                liveMonitors.erase(it);
+            } else {
+                sess = it->second;
+            }
+        }
+        if (!sess) {
+            sess = std::make_shared<LiveMonitorSession>();
+            if (!sess->start(rtDevice, mon)) {
+                return 0;
+            }
+            liveMonitors[mon] = sess;
+            SD_LOG_INFO("glass", "Live WGC monitor backdrop started (%dx%d)",
+                sess->size.Width, sess->size.Height);
+        }
+
+        const uint64_t id = nextLiveSubId++;
+        auto sub = std::make_shared<LiveSubscriber>();
+        sub->id = id;
+        sub->notifyHwnd = notifyHwnd;
+        sub->notifyMsg = notifyMsg;
+        {
+            std::lock_guard<std::mutex> plk(sess->pending->mu);
+            sess->pending->subscribers.push_back(std::move(sub));
+        }
+        return id;
+    }
+
+    void updateLiveSubscriberNotify(HMONITOR mon, uint64_t subId, HWND notifyHwnd, UINT notifyMsg) {
+        if (!mon || subId == 0) return;
+        std::shared_ptr<LiveMonitorSession> sess;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            auto it = liveMonitors.find(mon);
+            if (it == liveMonitors.end()) return;
+            sess = it->second;
+        }
+        if (!sess || !sess->pending) return;
+        std::lock_guard<std::mutex> plk(sess->pending->mu);
+        for (const auto& sub : sess->pending->subscribers) {
+            if (sub && sub->id == subId) {
+                sub->notifyHwnd = notifyHwnd;
+                sub->notifyMsg = notifyMsg;
+                sub->notified.store(false, std::memory_order_release);
+                break;
+            }
+        }
+    }
+
+    void unsubscribeLiveMonitor(HMONITOR mon, uint64_t subId) {
+        if (!mon || subId == 0) return;
+        std::shared_ptr<LiveMonitorSession> stopSess;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            auto it = liveMonitors.find(mon);
+            if (it == liveMonitors.end() || !it->second) return;
+            auto& sess = it->second;
+            bool empty = false;
+            if (sess->pending) {
+                std::lock_guard<std::mutex> plk(sess->pending->mu);
+                auto& subs = sess->pending->subscribers;
+                subs.erase(std::remove_if(subs.begin(), subs.end(),
+                    [subId](const std::shared_ptr<LiveSubscriber>& s) { return !s || s->id == subId; }),
+                    subs.end());
+                empty = subs.empty();
+                if (empty) {
+                    // Mark stopped while still holding liveMu so a concurrent subscribe creates a clean fresh session.
+                    sess->pending->stopped = true;
+                }
+            } else {
+                empty = true;
+            }
+            if (empty) {
+                stopSess = std::move(sess);
+                liveMonitors.erase(it);
+            }
+        }
+        if (stopSess) {
+            const uint64_t deliveredFrames = stopSess->activeSessionFrames;
+            stopSess->stop();
+            if (d3dCtx) d3dCtx->Flush();
+            ComPtr<IDXGIDevice3> d3;
+            if (d3dDevice && SUCCEEDED(d3dDevice.As(&d3)) && d3) {
+                d3->Trim();
+            }
+            SD_LOG_INFO("glass", "Live WGC monitor backdrop stopped (0 active glass surfaces, frames=%llu)",
+                static_cast<unsigned long long>(deliveredFrames));
+        }
+    }
+
+    bool consumeLiveMonitorFrame(
+        HMONITOR mon,
+        uint64_t subId,
+        RECT& outMonRect,
+        ComPtr<ID3D11Texture2D>& outTex,
+        int& outW,
+        int& outH,
+        uint64_t& outSeq) {
+        outTex.Reset();
+        outW = outH = 0;
+        outSeq = 0;
+        if (!gpuPipelineReady || !d3dDevice || !d3dCtx || !mon || subId == 0) return false;
+
+        std::shared_ptr<LiveMonitorSession> sess;
+        direct3d::IDirect3DDevice devCopy{ nullptr };
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            auto it = liveMonitors.find(mon);
+            if (it == liveMonitors.end() || !it->second) return false;
+            sess = it->second;
+            devCopy = rtDevice;
+        }
+        if (!sess || !sess->pending) return false;
+
+        std::lock_guard<std::mutex> slk(sess->sessionMu);
+        capture::Direct3D11CaptureFrame frame{ nullptr };
+        {
+            std::lock_guard<std::mutex> plk(sess->pending->mu);
+            for (const auto& sub : sess->pending->subscribers) {
+                if (sub && sub->id == subId) {
+                    sub->notified.store(false, std::memory_order_release);
+                    break;
+                }
+            }
+            if (sess->pending->stopped || sess->pending->closedByOs) return false;
+            if (sess->pending->frame) {
+                frame = std::move(sess->pending->frame);
+                sess->pending->frame = nullptr;
+            }
+        }
+
+        // Refresh monitor origin in case display arrangement shifted without resolution change.
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            sess->monitorRect = mi.rcMonitor;
+        }
+
+        if (frame) {
+            try {
+                const auto contentSize = frame.ContentSize();
+                auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                ComPtr<ID3D11Texture2D> srcTex;
+                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&srcTex))) && srcTex) {
+                    D3D11_TEXTURE2D_DESC srcDesc{};
+                    srcTex->GetDesc(&srcDesc);
+                    if (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && srcDesc.Width > 0 && srcDesc.Height > 0) {
+                        if (!sess->monitorTex ||
+                            sess->monTexW != static_cast<int>(srcDesc.Width) ||
+                            sess->monTexH != static_cast<int>(srcDesc.Height)) {
+                            sess->monitorTex.Reset();
+                            D3D11_TEXTURE2D_DESC td{};
+                            td.Width = srcDesc.Width;
+                            td.Height = srcDesc.Height;
+                            td.MipLevels = 1;
+                            td.ArraySize = 1;
+                            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                            td.SampleDesc.Count = 1;
+                            td.Usage = D3D11_USAGE_DEFAULT;
+                            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                            if (SUCCEEDED(d3dDevice->CreateTexture2D(&td, nullptr, &sess->monitorTex))) {
+                                sess->monTexW = static_cast<int>(srcDesc.Width);
+                                sess->monTexH = static_cast<int>(srcDesc.Height);
+                            } else {
+                                sess->monTexW = sess->monTexH = 0;
+                            }
+                        }
+                        if (sess->monitorTex) {
+                            d3dCtx->CopyResource(sess->monitorTex.Get(), srcTex.Get());
+                            ++sess->frameSeq;
+                            ++sess->activeSessionFrames;
+                        }
+                    }
+                }
+                const bool sizeChanged = (contentSize.Width > 0 && contentSize.Height > 0) &&
+                    (contentSize.Width != sess->size.Width || contentSize.Height != sess->size.Height);
+                frame.Close();
+                if (sizeChanged && devCopy && sess->pool) {
+                    {
+                        std::lock_guard<std::mutex> plk(sess->pending->mu);
+                        sess->pending->recreating = true;
+                    }
+                    try {
+                        sess->pool.Recreate(
+                            devCopy,
+                            directx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            1,
+                            contentSize);
+                        sess->size = contentSize;
+                    } catch (...) {}
+                    {
+                        std::lock_guard<std::mutex> plk(sess->pending->mu);
+                        sess->pending->recreating = false;
+                    }
+                }
+            } catch (...) {
+                try { frame.Close(); } catch (...) {}
+            }
+        }
+
+        if (!sess->monitorTex || sess->frameSeq == 0) return false;
+        outMonRect = sess->monitorRect;
+        outTex = sess->monitorTex;
+        outW = sess->monTexW;
+        outH = sess->monTexH;
+        outSeq = sess->frameSeq;
+        return true;
+    }
+
+    ~SharedGpuResources() {
+        std::map<HMONITOR, std::shared_ptr<LiveMonitorSession>> toStop;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            toStop.swap(liveMonitors);
+        }
+        for (auto& [mon, sess] : toStop) {
+            (void)mon;
+            if (sess) sess->stop();
+        }
+        rtDevice = nullptr;
+        rasterizer.Reset();
+        blendOpaque.Reset();
+        linClamp.Reset();
+        ps.Reset();
+        vs.Reset();
+        dcomp.Reset();
+        d2dDevice.Reset();
+        roundStroke.Reset();
+        d2dFactory.Reset();
+        dxgiFactory.Reset();
+        d3dCtx.Reset();
+        d3dDevice.Reset();
+        dwrite.Reset();
+        wic.Reset();
+        // Release ALL COM/WinRT objects BEFORE calling RoUninitialize() so proxies never tear down after uninit.
+        if (roInitialized && GetCurrentThreadId() == roInitThreadId) {
+            RoUninitialize();
+            roInitialized = false;
+        }
+    }
 };
 
 namespace {
@@ -478,12 +946,32 @@ std::shared_ptr<LiquidGlassSurface::SharedGpuResources> LiquidGlassSurface::acqu
     return res;
 }
 
+bool LiquidGlassSurface::acquireSharedD3D11(SharedD3D11Handle& out) {
+    out = SharedD3D11Handle{};
+    auto res = acquireSharedGpuResources();
+    if (!res || !res->d3dDevice || !res->d3dCtx) return false;
+    out.keepAlive = res;
+    out.device = res->d3dDevice;
+    out.context = res->d3dCtx;
+    return true;
+}
+
 LiquidGlassSurface::~LiquidGlassSurface() {
     shutdown();
 }
 
+void LiquidGlassSurface::trimGpuResources() const noexcept {
+    if (!d3dDevice_) return;
+    if (d3dCtx_) d3dCtx_->Flush();
+    ComPtr<IDXGIDevice3> d3;
+    if (SUCCEEDED(d3dDevice_.As(&d3)) && d3) {
+        d3->Trim();
+    }
+}
+
 bool LiquidGlassSurface::init(HWND targetHwnd) {
     if (initialized_) return true;
+    targetHwnd_ = targetHwnd;
     shared_ = acquireSharedGpuResources();
     if (!shared_) return false;
 
@@ -492,7 +980,7 @@ bool LiquidGlassSurface::init(HWND targetHwnd) {
     d2dFactory_ = shared_->d2dFactory;
     roundStroke_ = shared_->roundStroke;
 
-    if (shared_->gpuPipelineReady && shared_->d3dDevice && shared_->d2dDevice && shared_->dcomp) {
+    if (shared_->gpuPipelineReady && shared_->d3dDevice && shared_->d2dDevice && shared_->dcomp && targetHwnd) {
         d3dDevice_ = shared_->d3dDevice;
         d3dCtx_ = shared_->d3dCtx;
         dxgiFactory_ = shared_->dxgiFactory;
@@ -520,6 +1008,7 @@ bool LiquidGlassSurface::init(HWND targetHwnd) {
 }
 
 void LiquidGlassSurface::shutdown() {
+    setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
     gpuBmpCache_.clear();
     if (bgScratchDc_) {
         if (bgScratchOldBm_) SelectObject(bgScratchDc_, bgScratchOldBm_);
@@ -545,11 +1034,14 @@ void LiquidGlassSurface::shutdown() {
     bgSrv_.Reset();
     bgTex_.Reset();
     bgW_ = bgH_ = 0;
+    bgValidMinU_ = bgValidMinV_ = 0.0f;
+    bgValidMaxU_ = bgValidMaxV_ = 1.0f;
     rtv_.Reset();
     backBuffer_.Reset();
     swapChain_.Reset();
     dcompVisual_.Reset();
     dcompTarget_.Reset();
+    trimGpuResources();
     dcomp_.Reset();
     rasterizer_.Reset();
     blendOpaque_.Reset();
@@ -568,6 +1060,7 @@ void LiquidGlassSurface::shutdown() {
     dwrite_.Reset();
     wic_.Reset();
     shared_.reset();
+    targetHwnd_ = nullptr;
     canvasW_ = canvasH_ = 0;
     gpuReady_ = false;
     initialized_ = false;
@@ -597,13 +1090,19 @@ bool LiquidGlassSurface::ensureSwapChainSize(int w, int h) {
         d3dCtx_->OMSetRenderTargets(0, nullptr, nullptr);
         rtv_.Reset();
         backBuffer_.Reset();
-        if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h),
-                DXGI_FORMAT_UNKNOWN, 0))) {
+        const HRESULT rhr = swapChain_->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h),
+            DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(rhr)) {
+            if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
+                gpuReady_ = false;
+            }
             return false;
         }
     }
     if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer_))) ||
         FAILED(d3dDevice_->CreateRenderTargetView(backBuffer_.Get(), nullptr, &rtv_))) {
+        rtv_.Reset();
+        backBuffer_.Reset();
         return false;
     }
     canvasW_ = w;
@@ -650,31 +1149,174 @@ bool LiquidGlassSurface::ensureUiTextureSize(int w, int h) {
     return true;
 }
 
-void LiquidGlassSurface::uploadBgRgbaPixels(int w, int h, const uint8_t* pixelsBgra) {
-    if (!gpuReady_ || w <= 0 || h <= 0 || !pixelsBgra) return;
-    if (!bgTex_ || bgW_ != w || bgH_ != h) {
+bool LiquidGlassSurface::ensureBgTextureSize(int w, int h) {
+    if (!gpuReady_ || w <= 0 || h <= 0) return false;
+    if (bgTex_ && bgSrv_ && bgW_ == w && bgH_ == h) return true;
+    bgSrv_.Reset();
+    bgTex_.Reset();
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(w);
+    td.Height = static_cast<UINT>(h);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(d3dDevice_->CreateTexture2D(&td, nullptr, &bgTex_)) ||
+        FAILED(d3dDevice_->CreateShaderResourceView(bgTex_.Get(), nullptr, &bgSrv_))) {
         bgSrv_.Reset();
         bgTex_.Reset();
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = static_cast<UINT>(w);
-        td.Height = static_cast<UINT>(h);
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(d3dDevice_->CreateTexture2D(&td, nullptr, &bgTex_)) ||
-            FAILED(d3dDevice_->CreateShaderResourceView(bgTex_.Get(), nullptr, &bgSrv_))) {
-            bgSrv_.Reset();
-            bgTex_.Reset();
-            bgW_ = bgH_ = 0;
-            return;
-        }
-        bgW_ = w;
-        bgH_ = h;
+        bgW_ = bgH_ = 0;
+        return false;
     }
+    bgW_ = w;
+    bgH_ = h;
+    return true;
+}
+
+void LiquidGlassSurface::uploadBgRgbaPixels(int w, int h, const uint8_t* pixelsBgra) {
+    if (!gpuReady_ || w <= 0 || h <= 0 || !pixelsBgra) return;
+    if (!ensureBgTextureSize(w, h)) return;
     d3dCtx_->UpdateSubresource(bgTex_.Get(), 0, nullptr, pixelsBgra, static_cast<UINT>(w) * 4u, 0);
+    bgValidMinU_ = 0.0f;
+    bgValidMinV_ = 0.0f;
+    bgValidMaxU_ = 1.0f;
+    bgValidMaxV_ = 1.0f;
+}
+
+void LiquidGlassSurface::setLiveBackdropActive(
+    bool active,
+    HWND notifyHwnd,
+    UINT notifyMsg,
+    int screenX,
+    int screenY,
+    int w,
+    int h) {
+    if (!active || !gpuReady_ || !shared_ || w <= 0 || h <= 0) {
+        if (liveSubId_ != 0 && liveMon_ && shared_) {
+            shared_->unsubscribeLiveMonitor(liveMon_, liveSubId_);
+        }
+        liveActive_ = false;
+        liveSubId_ = 0;
+        liveMon_ = nullptr;
+        liveNotifyHwnd_ = nullptr;
+        liveNotifyMsg_ = 0;
+        lastLiveSeq_ = 0;
+        return;
+    }
+
+    // Safety guard: only enable live WGC monitor capture if this glass window is truly excluded from capture;
+    // otherwise WGC would capture this glass window itself and cause a 60 FPS hall-of-mirrors feedback loop.
+    DWORD aff = WDA_NONE;
+    if (!targetHwnd_ || !GetWindowDisplayAffinity(targetHwnd_, &aff) || aff != WDA_EXCLUDEFROMCAPTURE) {
+        if (liveSubId_ != 0 && liveMon_ && shared_) {
+            shared_->unsubscribeLiveMonitor(liveMon_, liveSubId_);
+        }
+        liveActive_ = false;
+        liveSubId_ = 0;
+        liveMon_ = nullptr;
+        return;
+    }
+
+    const RECT rc{ screenX, screenY, screenX + w, screenY + h };
+    const HMONITOR targetMon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if (!targetMon) return;
+
+    if (liveActive_ && liveMon_ == targetMon && liveSubId_ != 0) {
+        if (liveNotifyHwnd_ != notifyHwnd || liveNotifyMsg_ != notifyMsg) {
+            liveNotifyHwnd_ = notifyHwnd;
+            liveNotifyMsg_ = notifyMsg;
+            shared_->updateLiveSubscriberNotify(liveMon_, liveSubId_, notifyHwnd, notifyMsg);
+        }
+        if (liveX_ != screenX || liveY_ != screenY || liveW_ != w || liveH_ != h) {
+            liveX_ = screenX;
+            liveY_ = screenY;
+            liveW_ = w;
+            liveH_ = h;
+            lastLiveSeq_ = 0;
+        }
+        return;
+    }
+
+    if (liveSubId_ != 0 && liveMon_) {
+        shared_->unsubscribeLiveMonitor(liveMon_, liveSubId_);
+        liveSubId_ = 0;
+        liveMon_ = nullptr;
+    }
+
+    liveX_ = screenX;
+    liveY_ = screenY;
+    liveW_ = w;
+    liveH_ = h;
+    liveNotifyHwnd_ = notifyHwnd;
+    liveNotifyMsg_ = notifyMsg;
+    lastLiveSeq_ = 0;
+
+    const uint64_t id = shared_->subscribeLiveMonitor(targetMon, notifyHwnd, notifyMsg);
+    if (id != 0) {
+        liveMon_ = targetMon;
+        liveSubId_ = id;
+        liveActive_ = true;
+    } else {
+        liveActive_ = false;
+    }
+}
+
+bool LiquidGlassSurface::consumeLiveBackdropFrame() {
+    if (!liveActive_ || !gpuReady_ || !shared_ || liveSubId_ == 0 || !liveMon_ || liveW_ <= 0 || liveH_ <= 0) {
+        return false;
+    }
+
+    RECT monRect{};
+    ComPtr<ID3D11Texture2D> monTex;
+    int monTexW = 0;
+    int monTexH = 0;
+    uint64_t seq = 0;
+    if (!shared_->consumeLiveMonitorFrame(liveMon_, liveSubId_, monRect, monTex, monTexW, monTexH, seq)) {
+        return false;
+    }
+    if (!monTex || seq == 0) return false;
+    if (seq == lastLiveSeq_ && bgTex_ && bgSrv_ && bgW_ == liveW_ && bgH_ == liveH_) {
+        return false;
+    }
+    if (!ensureBgTextureSize(liveW_, liveH_)) return false;
+
+    const int relX = liveX_ - monRect.left;
+    const int relY = liveY_ - monRect.top;
+    const int srcL = std::clamp(relX, 0, monTexW);
+    const int srcT = std::clamp(relY, 0, monTexH);
+    const int srcR = std::clamp(relX + liveW_, 0, monTexW);
+    const int srcB = std::clamp(relY + liveH_, 0, monTexH);
+    const int copyW = srcR - srcL;
+    const int copyH = srcB - srcT;
+    if (copyW > 0 && copyH > 0) {
+        const UINT dstX = static_cast<UINT>(srcL - relX);
+        const UINT dstY = static_cast<UINT>(srcT - relY);
+        D3D11_BOX box{};
+        box.left = static_cast<UINT>(srcL);
+        box.top = static_cast<UINT>(srcT);
+        box.front = 0;
+        box.right = static_cast<UINT>(srcR);
+        box.bottom = static_cast<UINT>(srcB);
+        box.back = 1;
+        d3dCtx_->CopySubresourceRegion(bgTex_.Get(), 0, dstX, dstY, 0, monTex.Get(), 0, &box);
+
+        // Clamp shader UV sampling strictly to the populated subrect so edge-overhang popups never sample
+        // uninitialized black or stale margin strips along screen edges.
+        const float invW = 1.0f / static_cast<float>(liveW_);
+        const float invH = 1.0f / static_cast<float>(liveH_);
+        bgValidMinU_ = (static_cast<float>(dstX) + 0.5f) * invW;
+        bgValidMinV_ = (static_cast<float>(dstY) + 0.5f) * invH;
+        bgValidMaxU_ = (static_cast<float>(dstX + static_cast<UINT>(copyW)) - 0.5f) * invW;
+        bgValidMaxV_ = (static_cast<float>(dstY + static_cast<UINT>(copyH)) - 0.5f) * invH;
+        if (bgValidMaxU_ < bgValidMinU_) bgValidMaxU_ = bgValidMinU_;
+        if (bgValidMaxV_ < bgValidMinV_) bgValidMaxV_ = bgValidMinV_;
+    }
+
+    lastLiveSeq_ = seq;
+    ++liveFramesConsumed_;
+    return true;
 }
 
 void LiquidGlassSurface::captureScreenRectAsBg(int sx, int sy, int w, int h, bool forceSyntheticIfBlack) {
@@ -888,6 +1530,10 @@ bool LiquidGlassSurface::render(
     const float ch = static_cast<float>(canvasH_);
     if (cw <= 0.0f || ch <= 0.0f) return false;
 
+    if (liveActive_ && !outTestPixels) {
+        consumeLiveBackdropFrame();
+    }
+
     SharedGlassConstants cbData{};
     cbData.canvasW = cw;
     cbData.canvasH = ch;
@@ -918,6 +1564,10 @@ bool LiquidGlassSurface::render(
     cbData.hasUiTex = uiSrv_ ? 1.0f : 0.0f;
     cbData.hasFgTex = params.fgContentSrv ? 1.0f : 0.0f;
     cbData.fgAlpha = params.fgContentAlpha;
+    cbData.bgValidMinU = bgValidMinU_;
+    cbData.bgValidMinV = bgValidMinV_;
+    cbData.bgValidMaxU = bgValidMaxU_;
+    cbData.bgValidMaxV = bgValidMaxV_;
 
     auto* ctx = d3dCtx_.Get();
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -979,11 +1629,17 @@ bool LiquidGlassSurface::render(
                 ctx->Unmap(testReadbackTex_.Get(), 0);
             }
         }
+    } else if (testReadbackTex_) {
+        testReadbackTex_.Reset();
+        testRbW_ = testRbH_ = 0;
     }
 
     // Always Present() the DirectComposition SwapChain even when readback is requested,
     // so WS_EX_NOREDIRECTIONBITMAP windows never stay blank/unpresented on screen.
     const HRESULT presentHr = swapChain_->Present(0, 0);
+    if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET) {
+        gpuReady_ = false;
+    }
     if (outTestPixels) {
         return !outTestPixels->bgra.empty();
     }

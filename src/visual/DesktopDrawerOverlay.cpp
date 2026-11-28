@@ -22,6 +22,7 @@ constexpr wchar_t kPillClassName[] = L"StageDeckDesktopDrawerPillOverlay";
 constexpr UINT kMsgAnimTick = WM_APP + 71;
 constexpr UINT kMsgDelayTick = WM_APP + 72;
 constexpr UINT kMsgItemsReady = WM_APP + 73;
+constexpr UINT kMsgBackdropFrame = WM_APP + 74;
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
@@ -141,8 +142,10 @@ bool DesktopDrawerOverlay::start(
         return false;
     }
 
+    drawerExcludeFromCaptureOk_ = false;
+    liveBackdropOn_ = false;
     if (!allowCapture_) {
-        SetWindowDisplayAffinity(drawerHwnd_, WDA_EXCLUDEFROMCAPTURE);
+        drawerExcludeFromCaptureOk_ = (SetWindowDisplayAffinity(drawerHwnd_, WDA_EXCLUDEFROMCAPTURE) != FALSE);
         SetWindowDisplayAffinity(pillHwnd_, WDA_EXCLUDEFROMCAPTURE);
     }
 
@@ -153,6 +156,7 @@ bool DesktopDrawerOverlay::start(
 }
 
 void DesktopDrawerOverlay::stop() {
+    syncLiveBackdrop(false);
     pacer_.stop();
     stopWatcherThread();
     fallbackSheet_.release();
@@ -166,12 +170,15 @@ void DesktopDrawerOverlay::stop() {
         drawerHwnd_ = nullptr;
     }
     glass_.shutdown();
+    drawerExcludeFromCaptureOk_ = false;
+    liveBackdropOn_ = false;
     initialScanDone_ = false;
     deferredEmptyContext_ = false;
     hasSyncedEmptyContext_ = false;
     uiDirty_ = true;
     glintDirty_ = false;
     drawerPressed_ = false;
+    pillPressed_ = false;
     lastSheetShown_ = false;
     lastPillShown_ = false;
     winX_ = winY_ = winW_ = winH_ = 0;
@@ -321,6 +328,7 @@ void DesktopDrawerOverlay::onDisplayMetricsChanged(const RECT& monitorRect, cons
     const auto snap = controller_.buildSnapshot();
     renderFrame(snap);
     renderPillContent(snap);
+    syncWindowVisibility(snap);
 }
 
 void DesktopDrawerOverlay::setConfig(const core::DrawerConfig& cfg) {
@@ -341,6 +349,7 @@ void DesktopDrawerOverlay::setConfig(const core::DrawerConfig& cfg) {
     const auto snap = controller_.buildSnapshot();
     renderFrame(snap);
     renderPillContent(snap);
+    syncWindowVisibility(snap);
 }
 
 void DesktopDrawerOverlay::setDarkWallpaperTheme(bool darkWallpaper) {
@@ -350,6 +359,21 @@ void DesktopDrawerOverlay::setDarkWallpaperTheme(bool darkWallpaper) {
     const auto snap = controller_.buildSnapshot();
     renderFrame(snap);
     renderPillContent(snap);
+    syncWindowVisibility(snap);
+}
+
+void DesktopDrawerOverlay::syncLiveBackdrop(bool enable) {
+    const bool want = enable && drawerHwnd_ && !allowCapture_ && !testExternalItems_ &&
+        drawerExcludeFromCaptureOk_ && glass_.isGpuActive() && winW_ > 0 && winH_ > 0;
+    if (!want) {
+        if (liveBackdropOn_) {
+            glass_.setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+            liveBackdropOn_ = false;
+        }
+        return;
+    }
+    glass_.setLiveBackdropActive(true, drawerHwnd_, kMsgBackdropFrame, winX_, winY_, winW_, winH_);
+    liveBackdropOn_ = true;
 }
 
 void DesktopDrawerOverlay::ensureWindowLayoutAndBackdrop(bool recaptureBackdrop) {
@@ -369,11 +393,13 @@ void DesktopDrawerOverlay::ensureWindowLayoutAndBackdrop(bool recaptureBackdrop)
     cardCenterXInWin_ = padX + static_cast<float>(cardW) * 0.5f;
     cardBottomYInWin_ = topBouncePad + static_cast<float>(cardH);
 
+    bool boundsChanged = false;
     if (nextWinX != winX_ || nextWinY != winY_ || nextWinW != winW_ || nextWinH != winH_) {
         winX_ = nextWinX;
         winY_ = nextWinY;
         winW_ = nextWinW;
         winH_ = nextWinH;
+        boundsChanged = true;
         SetWindowPos(drawerHwnd_, nullptr, winX_, winY_, winW_, winH_, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -382,6 +408,9 @@ void DesktopDrawerOverlay::ensureWindowLayoutAndBackdrop(bool recaptureBackdrop)
         glass_.ensureUiTextureSize(cardW, cardH);
         if ((recaptureBackdrop || testExternalItems_) && !IsWindowVisible(drawerHwnd_)) {
             glass_.captureScreenRectAsBg(winX_, winY_, winW_, winH_, testExternalItems_);
+        }
+        if (boundsChanged && liveBackdropOn_) {
+            syncLiveBackdrop(true);
         }
     }
 
@@ -423,9 +452,14 @@ void DesktopDrawerOverlay::setStageEmptyContext(bool emptyDesktopNoPopup) {
 
 void DesktopDrawerOverlay::setFullscreenHidden(bool hidden) {
     const bool prev = controller_.isFullscreenHidden();
+    if (!hidden && controller_.stageEmptyActive() && controller_.config().autoShowOnEmptyStage &&
+        (!drawerHwnd_ || !IsWindowVisible(drawerHwnd_))) {
+        ensureWindowLayoutAndBackdrop(true);
+    }
     controller_.setFullscreenHidden(hidden, currentClockMs());
     if (hidden) {
         hasSyncedEmptyContext_ = false;
+        syncLiveBackdrop(false);
     }
     if (hidden || prev != hidden) {
         pacer_.setAnimating(controller_.isAnimating());
@@ -512,6 +546,7 @@ void DesktopDrawerOverlay::syncWindowVisibility(const core::DrawerVisualSnapshot
             lastSheetShown_ = wantSheet;
             ShowWindow(drawerHwnd_, wantSheet ? SW_SHOWNOACTIVATE : SW_HIDE);
         }
+        syncLiveBackdrop(wantSheet && !controller_.isFullscreenHidden());
     }
     if (pillHwnd_) {
         const bool wantPill = snap.pillVisible;
@@ -543,76 +578,90 @@ void DesktopDrawerOverlay::syncZOrderBelow(
     }
 }
 
-void DesktopDrawerOverlay::renderUiTexture() {
-    const float d = dpiScale_;
-    if (!glass_.ensureTexts(d)) return;
-    auto* rt = glass_.beginUiDraw();
+void DesktopDrawerOverlay::drawDrawerUiContents(
+    ID2D1RenderTarget* rt,
+    ID2D1DeviceContext* dc,
+    std::unordered_map<std::wstring, GlassCachedBitmap>& bmpCache,
+    const core::DrawerVisualSnapshot& snap,
+    float offsetX,
+    float offsetY,
+    float opacityMul) {
     if (!rt) return;
-
-    const auto snap = controller_.buildSnapshot();
+    const float d = dpiScale_;
+    const float op = std::clamp(opacityMul, 0.0f, 1.0f);
     const auto& cfg = controller_.config();
     const auto& texts = glass_.texts();
 
+    auto offR = [offsetX, offsetY](const RectF& r) noexcept -> RectF {
+        return RectF{ r.left + offsetX, r.top + offsetY, r.right + offsetX, r.bottom + offsetY };
+    };
+
     ComPtr<ID2D1SolidColorBrush> textPri, textSec, chipBg, chipRim, hoverFill, hoverRim, grabberB, scrollB, iconShadow;
     if (darkWallpaper_) {
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(252, 253, 255, 0.98f), &textPri);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(232, 236, 245, 0.78f), &textSec);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.14f), &chipBg);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.30f), &chipRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.24f), &hoverFill);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.56f), &hoverRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.44f), &grabberB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.38f), &scrollB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(0, 0, 0, 0.52f), &iconShadow);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(252, 253, 255, 0.98f * op), &textPri);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(232, 236, 245, 0.78f * op), &textSec);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.14f * op), &chipBg);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.30f * op), &chipRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.24f * op), &hoverFill);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.56f * op), &hoverRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.44f * op), &grabberB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.38f * op), &scrollB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(0, 0, 0, 0.52f * op), &iconShadow);
     } else {
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 22, 26, 0.96f), &textPri);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(46, 50, 58, 0.72f), &textSec);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.42f), &chipBg);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.78f), &chipRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.62f), &hoverFill);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(10, 132, 255, 0.46f), &hoverRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f), &grabberB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f), &scrollB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.40f), &iconShadow);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 22, 26, 0.96f * op), &textPri);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(46, 50, 58, 0.72f * op), &textSec);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.42f * op), &chipBg);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.78f * op), &chipRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.62f * op), &hoverFill);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(10, 132, 255, 0.46f * op), &hoverRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f * op), &grabberB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f * op), &scrollB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.40f * op), &iconShadow);
     }
+    if (!textPri || !textSec) return;
 
     const float grabW = 40.0f * d;
     const float grabH = 4.2f * d;
-    const float grabX = (snap.cardRectScreen.width() - grabW) * 0.5f;
-    const float grabY = 8.0f * d;
-    rt->FillRoundedRectangle(D2D1::RoundedRect(
-        D2D1::RectF(grabX, grabY, grabX + grabW, grabY + grabH), grabH * 0.5f, grabH * 0.5f), grabberB.Get());
+    const float grabX = offsetX + (snap.cardRectScreen.width() - grabW) * 0.5f;
+    const float grabY = offsetY + 8.0f * d;
+    if (grabberB) {
+        rt->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(grabX, grabY, grabX + grabW, grabY + grabH), grabH * 0.5f, grabH * 0.5f), grabberB.Get());
+    }
 
     const std::wstring headerTitle = L"桌面文件";
+    const RectF titleRc = offR(snap.buttons.titleRect);
     if (texts.title) {
         if (darkWallpaper_ && iconShadow) {
-            const D2D1_RECT_F sRc = D2D1::RectF(snap.buttons.titleRect.left, snap.buttons.titleRect.top + 1.0f * d,
-                snap.buttons.titleRect.right, snap.buttons.titleRect.bottom + 1.0f * d);
+            const D2D1_RECT_F sRc = D2D1::RectF(titleRc.left, titleRc.top + 1.0f * d,
+                titleRc.right, titleRc.bottom + 1.0f * d);
             rt->DrawText(headerTitle.c_str(), static_cast<UINT32>(headerTitle.size()),
                 texts.title.Get(), sRc, iconShadow.Get());
         }
         rt->DrawText(headerTitle.c_str(), static_cast<UINT32>(headerTitle.size()),
-            texts.title.Get(), glass_ui::toD2Rect(snap.buttons.titleRect), textPri.Get());
+            texts.title.Get(), glass_ui::toD2Rect(titleRc), textPri.Get());
     }
 
     const std::wstring countTxt = std::to_wstring(uiBridge_.records().size()) + L" 项";
-    if (auto bPath = glass_ui::buildSquirclePath(glass_.d2dFactory(), snap.buttons.badgeRect, 11.0f * d, 1.55f, 3.8f)) {
-        rt->FillGeometry(bPath.Get(), chipBg.Get());
-        rt->DrawGeometry(bPath.Get(), chipRim.Get(), 0.75f * d);
+    const RectF badgeRc = offR(snap.buttons.badgeRect);
+    if (auto bPath = glass_ui::buildSquirclePath(glass_.d2dFactory(), badgeRc, 11.0f * d, 1.55f, 3.8f)) {
+        if (chipBg) rt->FillGeometry(bPath.Get(), chipBg.Get());
+        if (chipRim) rt->DrawGeometry(bPath.Get(), chipRim.Get(), 0.75f * d);
     }
     if (texts.badge) {
         rt->DrawText(countTxt.c_str(), static_cast<UINT32>(countTxt.size()),
-            texts.badge.Get(), glass_ui::toD2Rect(snap.buttons.badgeRect), textSec.Get());
+            texts.badge.Get(), glass_ui::toD2Rect(badgeRc), textSec.Get());
     }
 
-    auto drawCircleBtn = [&](const RectF& br, core::DrawerButtonHit id) {
+    auto drawCircleBtn = [&](const RectF& rawBr, core::DrawerButtonHit id) {
+        const RectF br = offR(rawBr);
         const bool hov = (snap.hoveredButton == id);
         const float cx = (br.left + br.right) * 0.5f;
         const float cy = (br.top + br.bottom) * 0.5f;
         const float r = std::min(br.width(), br.height()) * 0.5f;
         const D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r);
-        rt->FillEllipse(el, hov ? hoverFill.Get() : chipBg.Get());
-        rt->DrawEllipse(el, hov ? hoverRim.Get() : chipRim.Get(), 0.90f * d);
+        if (ID2D1Brush* fillBr = hov ? hoverFill.Get() : chipBg.Get()) rt->FillEllipse(el, fillBr);
+        if (ID2D1Brush* rimBr = hov ? hoverRim.Get() : chipRim.Get()) rt->DrawEllipse(el, rimBr, 0.90f * d);
         ID2D1Brush* fg = hov ? textPri.Get() : textSec.Get();
         if (id == core::DrawerButtonHit::OpenFolder) {
             glass_ui::drawVectorFolderIcon(rt, glass_.roundStroke(), br, d, fg);
@@ -626,7 +675,7 @@ void DesktopDrawerOverlay::renderUiTexture() {
     drawCircleBtn(snap.buttons.refreshBtn,    core::DrawerButtonHit::Refresh);
     drawCircleBtn(snap.buttons.collapseBtn,   core::DrawerButtonHit::Collapse);
 
-    const RectF& vp = snap.gridViewportLocal;
+    const RectF vp = offR(snap.gridViewportLocal);
     rt->PushAxisAlignedClip(glass_ui::toD2Rect(vp), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     const auto& recs = uiBridge_.records();
@@ -637,25 +686,24 @@ void DesktopDrawerOverlay::renderUiTexture() {
                 glass_ui::toD2Rect(vp), textSec.Get());
         }
     } else {
-        auto& bmpCache = glass_.gpuBmpCache();
         for (const auto& tv : snap.tiles) {
             if (tv.itemIndex < 0 || static_cast<size_t>(tv.itemIndex) >= recs.size()) continue;
             const auto& rec = recs[static_cast<size_t>(tv.itemIndex)];
-            const RectF& tr = tv.tileRectLocal;
+            const RectF tr = offR(tv.tileRectLocal);
 
             if (tv.hoverAlpha > 0.01f) {
                 if (auto tileSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), tr, 18.0f * d, 1.60f, 3.8f)) {
                     ComPtr<ID2D1SolidColorBrush> hFill, hRim;
                     rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.22f * tv.hoverAlpha)
-                                       : glass_ui::rgbaF(255, 255, 255, 0.54f * tv.hoverAlpha),
+                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.22f * tv.hoverAlpha * op)
+                                       : glass_ui::rgbaF(255, 255, 255, 0.54f * tv.hoverAlpha * op),
                         &hFill);
                     rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.48f * tv.hoverAlpha)
-                                       : glass_ui::rgbaF(10, 132, 255, 0.44f * tv.hoverAlpha),
+                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.48f * tv.hoverAlpha * op)
+                                       : glass_ui::rgbaF(10, 132, 255, 0.44f * tv.hoverAlpha * op),
                         &hRim);
-                    rt->FillGeometry(tileSq.Get(), hFill.Get());
-                    rt->DrawGeometry(tileSq.Get(), hRim.Get(), 1.0f * d);
+                    if (hFill) rt->FillGeometry(tileSq.Get(), hFill.Get());
+                    if (hRim) rt->DrawGeometry(tileSq.Get(), hRim.Get(), 1.0f * d);
                 }
             }
 
@@ -668,8 +716,12 @@ void DesktopDrawerOverlay::renderUiTexture() {
                 cx + effIconSz * 0.5f, cy + effIconSz * 0.5f);
 
             if (ID2D1Bitmap* bmp = glass_.resolveBitmap(rt, bmpCache, rec)) {
-                rt->DrawBitmap(bmp, iconDst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-            } else {
+                if (dc) {
+                    dc->DrawBitmap(bmp, iconDst, op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                } else {
+                    rt->DrawBitmap(bmp, iconDst, op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+            } else if (chipBg) {
                 const RectF ph{ iconDst.left + 4.0f * d, iconDst.top + 4.0f * d,
                     iconDst.right - 4.0f * d, iconDst.bottom - 4.0f * d };
                 if (auto pSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), ph, 13.0f * d, 1.60f, 3.8f)) {
@@ -692,17 +744,27 @@ void DesktopDrawerOverlay::renderUiTexture() {
     }
     rt->PopAxisAlignedClip();
 
-    if (snap.maxScrollPx > 1.0f) {
+    if (snap.maxScrollPx > 1.0f && scrollB) {
         const float trackH = vp.height() - 8.0f * d;
         const float totalH = vp.height() + snap.maxScrollPx;
         const float thumbH = std::max(24.0f * d, trackH * (vp.height() / std::max(1.0f, totalH)));
         const float ratio = std::clamp(snap.scrollOffsetPx / snap.maxScrollPx, 0.0f, 1.0f);
         const float thumbY = vp.top + 4.0f * d + (trackH - thumbH) * ratio;
         const float thumbW = 4.0f * d;
-        const float thumbX = snap.cardRectScreen.width() - (cfg.horizontalPadDip * 0.45f) * d;
+        const float thumbX = offsetX + snap.cardRectScreen.width() - (cfg.horizontalPadDip * 0.45f) * d;
         rt->FillRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(thumbX, thumbY, thumbX + thumbW, thumbY + thumbH), thumbW * 0.5f, thumbW * 0.5f), scrollB.Get());
     }
+}
+
+void DesktopDrawerOverlay::renderUiTexture() {
+    const float d = dpiScale_;
+    if (!glass_.ensureTexts(d)) return;
+    auto* rt = glass_.beginUiDraw();
+    if (!rt) return;
+
+    const auto snap = controller_.buildSnapshot();
+    drawDrawerUiContents(rt, rt, glass_.gpuBmpCache(), snap, 0.0f, 0.0f, 1.0f);
 
     glass_.endUiDraw();
     uiDirty_ = false;
@@ -764,10 +826,13 @@ void DesktopDrawerOverlay::renderFrame(const core::DrawerVisualSnapshot& snap, P
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
     ComPtr<ID2D1SolidColorBrush> fillB, rimB;
     const float op = outTestPixels ? 1.0f : snap.opacity;
-    rt->CreateSolidColorBrush(glass_ui::rgbaF(26, 28, 36, 0.86f * op), &fillB);
-    rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.72f * op), &rimB);
-    rt->FillGeometry(sqPath.Get(), fillB.Get());
-    rt->DrawGeometry(sqPath.Get(), rimB.Get(), 1.4f * dpiScale_);
+    rt->CreateSolidColorBrush(
+        darkWallpaper_ ? glass_ui::rgbaF(26, 28, 36, 0.88f * op) : glass_ui::rgbaF(246, 248, 252, 0.92f * op), &fillB);
+    rt->CreateSolidColorBrush(
+        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.56f * op) : glass_ui::rgbaF(255, 255, 255, 0.86f * op), &rimB);
+    if (fillB) rt->FillGeometry(sqPath.Get(), fillB.Get());
+    if (rimB) rt->DrawGeometry(sqPath.Get(), rimB.Get(), 1.4f * dpiScale_);
+    drawDrawerUiContents(rt, nullptr, fallbackSheet_.bmpCache, snap, cardLocal.left, cardLocal.top, op);
     rt->EndDraw();
     fallbackSheet_.copyToDibBits();
 
@@ -946,6 +1011,13 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
     case kMsgDelayTick:
         pacer_.acknowledgeDelayTick();
         return 0;
+    case kMsgBackdropFrame: {
+        const auto snap = controller_.buildSnapshot();
+        if (snap.sheetVisible && IsWindowVisible(hwnd) && glass_.consumeLiveBackdropFrame()) {
+            renderFrame(snap);
+        }
+        return 0;
+    }
     case WM_MOUSEMOVE: {
         if (menuOpen_) return 0;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -1065,7 +1137,21 @@ LRESULT DesktopDrawerOverlay::handlePillMessage(HWND hwnd, UINT msg, WPARAM wp, 
         }
         return HTCLIENT;
     }
-    case WM_LBUTTONUP:
+    case WM_LBUTTONDOWN:
+        pillPressed_ = true;
+        SetCapture(hwnd);
+        return 0;
+    case WM_CAPTURECHANGED:
+        pillPressed_ = false;
+        return 0;
+    case WM_LBUTTONUP: {
+        const bool wasPressed = pillPressed_;
+        pillPressed_ = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (!wasPressed) return 0;
+        revealFromBottom();
+        return 0;
+    }
     case WM_RBUTTONUP:
         revealFromBottom();
         return 0;

@@ -32,6 +32,7 @@ void RightDockController::setConfig(
         folderMeniscus_.snap(0.0f);
         folderReducedFade_.snap(0.0f);
         wechatState_ = RightWeChatAnimState::Collapsed;
+        wechatWasExpandedBeforeFullscreen_ = false;
         wechatZoomSpring_.snap(0.0f);
         wechatReducedFade_.snap(0.0f);
     } else if (reducedChanged) {
@@ -143,6 +144,8 @@ void RightDockController::setFullscreenHidden(bool hidden, double nowMs) {
     if (fullscreenHidden_ == hidden) return;
     fullscreenHidden_ = hidden;
     if (hidden) {
+        wechatWasExpandedBeforeFullscreen_ =
+            (wechatState_ == RightWeChatAnimState::Expanded || wechatState_ == RightWeChatAnimState::Expanding);
         hoveredPill_ = RightPillHit::None;
         hoveredShortcutIndex_ = -1;
         hoveredFolderBtn_ = DrawerButtonHit::None;
@@ -164,6 +167,13 @@ void RightDockController::setFullscreenHidden(bool hidden, double nowMs) {
         wechatState_ = RightWeChatAnimState::Collapsed;
         wechatZoomSpring_.snap(0.0f);
         wechatReducedFade_.snap(0.0f);
+    } else if (wechatWasExpandedBeforeFullscreen_) {
+        wechatWasExpandedBeforeFullscreen_ = false;
+        if (cfg_.enabled) {
+            wechatState_ = RightWeChatAnimState::Expanded;
+            wechatZoomSpring_.snap(1.0f);
+            wechatReducedFade_.snap(1.0f);
+        }
     }
 }
 

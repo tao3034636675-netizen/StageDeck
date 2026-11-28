@@ -33,6 +33,7 @@ struct DragControllerConfig {
     motion::MotionTokens motion = motion::kDefaultMotion;
     float dpiScale = 1.5f;
     int screenWidthPx = 0;
+    int screenHeightPx = 0;
     bool reducedMotion = false;
     bool smoothGapInsert = false;
 };
@@ -136,6 +137,7 @@ public:
 
     bool inStripZoneEnter(float xPx) const noexcept;
     bool inStripZoneStay(float xPx) const noexcept;
+    bool inStripZoneY(float yPx) const noexcept;
     static int computeGapInsertIndex(
         float cursorYLocalPx, float top0Px, float pitchPx, int groupCount, int scrollIndex) noexcept;
 

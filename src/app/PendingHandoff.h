@@ -2,6 +2,8 @@
 
 #include "window/RecoveryJournal.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -13,13 +15,19 @@ namespace stagedeck::app {
 class PendingHandoff {
 public:
     bool begin(const win::WindowJournalEntry& entry, uint64_t transaction,
-        int64_t now, int64_t frequency, uint32_t eventTick) {
+        int64_t now, int64_t frequency, uint32_t eventTick, double timeoutSec = 1.0) {
         if (entry_ || entry.hwnd == 0 || entry.pid == 0 || entry.threadId == 0 ||
             entry.processCreateTime == 0 || entry.className.empty() || transaction == 0 ||
-            now < 0 || frequency <= 0 || now > std::numeric_limits<int64_t>::max() - frequency) return false;
+            now < 0 || frequency <= 0) return false;
+        const double clampedSec = (std::isfinite(timeoutSec) && timeoutSec > 1.0)
+            ? std::min(timeoutSec, 10.0) : 1.0;
+        const int64_t timeoutTicks = (clampedSec <= 1.0)
+            ? frequency
+            : std::max<int64_t>(frequency, static_cast<int64_t>(std::llround(static_cast<double>(frequency) * clampedSec)));
+        if (now > std::numeric_limits<int64_t>::max() - timeoutTicks) return false;
         entry_ = entry;
         transaction_ = transaction;
-        deadline_ = now + frequency;
+        deadline_ = now + timeoutTicks;
         eventTick_ = eventTick;
         fgBefore_ = 0;
         phase_ = Phase::Registered;

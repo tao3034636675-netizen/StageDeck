@@ -6,7 +6,7 @@
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dwmapi.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -647,6 +647,17 @@ void FlightOverlay::clearAndHide() {
     if (!hwnd_ || !impl_) return;
     if (!shown_) return;
     shown_ = false;
+    if (impl_->renderTarget && impl_->context && impl_->swapChain) {
+        constexpr float kClear[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+        impl_->context->ClearRenderTargetView(impl_->renderTarget.Get(), kClear);
+        impl_->swapChain->Present(0, 0);
+        if (impl_->composition) impl_->composition->Commit();
+        impl_->context->Flush();
+        ComPtr<IDXGIDevice3> dxgi3;
+        if (impl_->device && SUCCEEDED(impl_->device.As(&dxgi3)) && dxgi3) {
+            dxgi3->Trim();
+        }
+    }
     ShowWindow(hwnd_, SW_HIDE);
 }
 

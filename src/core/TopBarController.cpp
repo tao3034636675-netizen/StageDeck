@@ -1075,6 +1075,23 @@ void TopBarController::rebuildBarLayout() {
         curRightX += w + gapPx;
     }
 
+    // Clamp left items (ActiveAppName or trailing desktop menus) so they never overlap rightItems_ on narrow screens.
+    const float maxLeftRight = rightBlockStartX - std::round(16.0f * dpiScale_);
+    if (!leftItems_.empty() && leftItems_.back().rect.right > maxLeftRight) {
+        if (!fgIsDesktop_ && leftItems_.back().id == TopBarHitId::ActiveAppName) {
+            const float minAppRight = leftItems_.back().rect.left + std::round(48.0f * dpiScale_);
+            leftItems_.back().rect.right = std::max(minAppRight, maxLeftRight);
+        } else {
+            while (leftItems_.size() > 2 && leftItems_.back().rect.right > maxLeftRight) {
+                leftItems_.pop_back();
+            }
+            if (leftItems_.size() > 1 && leftItems_.back().rect.right > maxLeftRight) {
+                const float minItemRight = leftItems_.back().rect.left + std::round(36.0f * dpiScale_);
+                leftItems_.back().rect.right = std::max(minItemRight, maxLeftRight);
+            }
+        }
+    }
+
     // Build macOS-style menu bar tray area cleanly to the left of rightItems_ without colliding with leftItems_.
     if (!metrics_.trayApps.empty()) {
         const float leftGuard = (leftItems_.empty() ? 0.0f : leftItems_.back().rect.right) + std::round(24.0f * dpiScale_);
@@ -1428,7 +1445,8 @@ void TopBarController::rebuildPopupLayout() {
     }
 
     case TopBarPopupKind::TrayOverflowMenu: {
-        popW = std::round(324.0f * dpiScale_);
+        const int cols = (metrics_.trayApps.size() > 20) ? 5 : 4;
+        popW = std::round(((cols == 5) ? 388.0f : 324.0f) * dpiScale_);
         popupLayout_.title = L"菜单栏后台应用";
         wchar_t cntStr[32]{};
         std::swprintf(cntStr, std::size(cntStr), L"%zu 项", metrics_.trayApps.size());
@@ -1436,7 +1454,8 @@ void TopBarController::rebuildPopupLayout() {
         if (metrics_.trayApps.empty()) {
             addRow(TopBarActionId::None, L"暂无已运行的第三方托盘应用", L"", false);
         } else {
-            for (size_t i = 0; i < metrics_.trayApps.size() && i < 20; ++i) {
+            const size_t maxTiles = 35;
+            for (size_t i = 0; i < metrics_.trayApps.size() && i < maxTiles; ++i) {
                 const auto& t = metrics_.trayApps[i];
                 addRow(TopBarActionId::TrayOpenApp, t.displayName, L"", true, false, false,
                     static_cast<int>(i), false, TopBarRowStyle::TrayGridTile, t.tooltip);
@@ -1473,13 +1492,16 @@ void TopBarController::rebuildPopupLayout() {
     const float minLeft = std::round(8.0f * dpiScale_);
     const float maxLeft = std::max(minLeft, screenWidthPx_ - popW - std::round(8.0f * dpiScale_));
     popLeft = std::clamp(popLeft, minLeft, maxLeft);
+    const float maxPopH = std::max(std::round(160.0f * dpiScale_), screenHeightPx_ - popTop - std::round(12.0f * dpiScale_));
 
     if (openPopup_ == TopBarPopupKind::ControlCenter) {
-        const float pad = std::round(12.0f * dpiScale_);
-        const float gap = std::round(8.0f * dpiScale_);
+        const float naturalH = std::round(332.0f * dpiScale_);
+        const float vScale = (naturalH > maxPopH && naturalH > 1.0f) ? std::clamp(maxPopH / naturalH, 0.72f, 1.0f) : 1.0f;
+        const float pad = std::round(12.0f * dpiScale_ * vScale);
+        const float gap = std::round(8.0f * dpiScale_ * vScale);
         const float colW = (popW - pad * 2.0f - gap) * 0.5f;
         const float bentoTop = popTop + pad;
-        const float connH = std::round(36.0f * dpiScale_);
+        const float connH = std::round(36.0f * dpiScale_ * vScale);
         // rows[0..2]: Wi-Fi, Bluetooth, StageDeck inside top-left 3-row Bento card
         for (int i = 0; i < 3 && i < static_cast<int>(popupLayout_.rows.size()); ++i) {
             const float y0 = bentoTop + static_cast<float>(i) * connH;
@@ -1488,7 +1510,7 @@ void TopBarController::rebuildPopupLayout() {
             };
         }
         // rows[3..4]: Strip & TopBar mode tiles on top-right column
-        const float tileH = std::round(50.0f * dpiScale_);
+        const float tileH = std::round((connH * 3.0f - gap) * 0.5f);
         if (popupLayout_.rows.size() > 3) {
             popupLayout_.rows[3].rect = RectF{
                 popLeft + pad + colW + gap, bentoTop, popLeft + popW - pad, bentoTop + tileH
@@ -1499,16 +1521,18 @@ void TopBarController::rebuildPopupLayout() {
                 popLeft + pad + colW + gap, bentoTop + tileH + gap, popLeft + popW - pad, bentoTop + tileH * 2.0f + gap
             };
         }
-        float curY = bentoTop + std::round(108.0f * dpiScale_) + gap;
+        float curY = bentoTop + connH * 3.0f + gap;
         // Display capsule slider card
-        const float sliderCardH = std::round(54.0f * dpiScale_);
+        const float sliderCardH = std::round(54.0f * dpiScale_ * vScale);
+        const float sliderTopOff = std::round(22.0f * dpiScale_ * vScale);
+        const float sliderBotOff = std::round(44.0f * dpiScale_ * vScale);
         popupLayout_.hasDisplaySlider = metrics_.hasBrightness;
         popupLayout_.displaySliderPercent = metrics_.brightnessPercent;
         popupLayout_.displaySliderRect = RectF{
             popLeft + pad + std::round(10.0f * dpiScale_),
-            curY + std::round(22.0f * dpiScale_),
+            curY + sliderTopOff,
             popLeft + popW - pad - std::round(10.0f * dpiScale_),
-            curY + std::round(44.0f * dpiScale_),
+            curY + sliderBotOff,
         };
         curY += sliderCardH + gap;
 
@@ -1516,16 +1540,16 @@ void TopBarController::rebuildPopupLayout() {
         popupLayout_.volumeSliderPercent = metrics_.volumeMuted ? 0 : metrics_.volumePercent;
         popupLayout_.volumeSliderRect = RectF{
             popLeft + pad + std::round(10.0f * dpiScale_),
-            curY + std::round(22.0f * dpiScale_),
+            curY + sliderTopOff,
             popLeft + popW - pad - std::round(10.0f * dpiScale_),
-            curY + std::round(44.0f * dpiScale_),
+            curY + sliderBotOff,
         };
         curY += sliderCardH + gap;
 
         // Media compact card
-        const float mediaCardH = std::round(44.0f * dpiScale_);
+        const float mediaCardH = std::round(44.0f * dpiScale_ * vScale);
         const float btnW = std::round(26.0f * dpiScale_);
-        const float btnH = std::round(26.0f * dpiScale_);
+        const float btnH = std::round(26.0f * dpiScale_ * vScale);
         const float btnY = curY + (mediaCardH - btnH) * 0.5f;
         const float btnRight = popLeft + popW - pad - std::round(10.0f * dpiScale_);
         popupLayout_.mediaNextRect = RectF{ btnRight - btnW, btnY, btnRight, btnY + btnH };
@@ -1534,7 +1558,7 @@ void TopBarController::rebuildPopupLayout() {
         curY += mediaCardH + gap;
 
         // Bottom pill buttons (rows[5..6])
-        const float pillH = std::round(34.0f * dpiScale_);
+        const float pillH = std::round(34.0f * dpiScale_ * vScale);
         if (popupLayout_.rows.size() > 5) {
             popupLayout_.rows[5].rect = RectF{ popLeft + pad, curY, popLeft + pad + colW, curY + pillH };
         }
@@ -1542,7 +1566,7 @@ void TopBarController::rebuildPopupLayout() {
             popupLayout_.rows[6].rect = RectF{ popLeft + pad + colW + gap, curY, popLeft + popW - pad, curY + pillH };
         }
         curY += pillH + pad;
-        popupLayout_.bounds = RectF{ popLeft, popTop, popLeft + popW, curY };
+        popupLayout_.bounds = RectF{ popLeft, popTop, popLeft + popW, std::min(curY, popTop + maxPopH) };
         return;
     }
 
@@ -1550,12 +1574,23 @@ void TopBarController::rebuildPopupLayout() {
         popupLayout_.rows.front().style == TopBarRowStyle::TrayGridTile) {
         const float pad = std::round(12.0f * dpiScale_);
         const float gap = std::round(6.0f * dpiScale_);
-        const int cols = 4;
+        const int cols = (metrics_.trayApps.size() > 20) ? 5 : 4;
         const float cellW = (popW - pad * 2.0f - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
-        const float cellH = std::round(64.0f * dpiScale_);
         const float gridTop = popTop + headerH + std::round(4.0f * dpiScale_);
-        const int numItems = static_cast<int>(popupLayout_.rows.size());
-        const int numRows = (numItems + cols - 1) / cols;
+        const float availGridH = std::max(std::round(64.0f * dpiScale_), maxPopH - (headerH + std::round(4.0f * dpiScale_) + pad));
+        float cellH = std::round(64.0f * dpiScale_);
+        int numItems = static_cast<int>(popupLayout_.rows.size());
+        int numRows = (numItems + cols - 1) / cols;
+        if (numRows > 0 && static_cast<float>(numRows) * cellH + static_cast<float>(std::max(0, numRows - 1)) * gap > availGridH) {
+            const float compactCellH = std::floor((availGridH - static_cast<float>(std::max(0, numRows - 1)) * gap) / static_cast<float>(numRows));
+            cellH = std::max(std::round(48.0f * dpiScale_), std::min(cellH, compactCellH));
+            const int maxFitRows = std::max(1, static_cast<int>(std::floor((availGridH + gap) / (cellH + gap))));
+            if (numRows > maxFitRows) {
+                numRows = maxFitRows;
+                numItems = std::min(numItems, numRows * cols);
+                popupLayout_.rows.resize(static_cast<size_t>(numItems));
+            }
+        }
         for (int i = 0; i < numItems; ++i) {
             const int r = i / cols;
             const int c = i % cols;
@@ -1563,8 +1598,8 @@ void TopBarController::rebuildPopupLayout() {
             const float y0 = gridTop + static_cast<float>(r) * (cellH + gap);
             popupLayout_.rows[static_cast<size_t>(i)].rect = RectF{ x0, y0, x0 + cellW, y0 + cellH };
         }
-        const float popH = headerH + std::round(4.0f * dpiScale_) +
-            static_cast<float>(numRows) * cellH + static_cast<float>(std::max(0, numRows - 1)) * gap + pad;
+        const float popH = std::min(maxPopH, headerH + std::round(4.0f * dpiScale_) +
+            static_cast<float>(numRows) * cellH + static_cast<float>(std::max(0, numRows - 1)) * gap + pad);
         popupLayout_.bounds = RectF{ popLeft, popTop, popLeft + popW, popTop + popH };
         return;
     }
@@ -1573,10 +1608,32 @@ void TopBarController::rebuildPopupLayout() {
         ? std::round(34.0f * dpiScale_)
         : 0.0f;
     const bool showLunarOrHol = cfg_.showLunarCalendar || cfg_.showHolidays;
-    const float calGridH = (openPopup_ == TopBarPopupKind::Calendar)
-        ? std::round((showLunarOrHol ? 228.0f : 168.0f) * dpiScale_)
+    float calCellH = std::round((showLunarOrHol ? 31.0f : 22.0f) * dpiScale_);
+    const float calHdrH = std::round(24.0f * dpiScale_);
+    float calGridH = (openPopup_ == TopBarPopupKind::Calendar)
+        ? (calHdrH + calCellH * 6.0f + std::round(18.0f * dpiScale_))
         : 0.0f;
-    const float popH = headerH + sliderBandH + static_cast<float>(popupLayout_.rows.size()) * rowH + calGridH + std::round(12.0f * dpiScale_);
+    float effRowH = rowH;
+    const float bottomPad = std::round(12.0f * dpiScale_);
+    float popH = headerH + sliderBandH + static_cast<float>(popupLayout_.rows.size()) * effRowH + calGridH + bottomPad;
+    if (popH > maxPopH) {
+        if (openPopup_ == TopBarPopupKind::Calendar) {
+            const float availCal = std::max(std::round(120.0f * dpiScale_), maxPopH - (headerH + bottomPad + static_cast<float>(popupLayout_.rows.size()) * std::round(22.0f * dpiScale_)));
+            effRowH = std::min(effRowH, std::round(22.0f * dpiScale_));
+            calCellH = std::max(std::round(18.0f * dpiScale_), std::floor((availCal - calHdrH - std::round(8.0f * dpiScale_)) / 6.0f));
+            calGridH = calHdrH + calCellH * 6.0f + std::round(8.0f * dpiScale_);
+            popH = std::min(maxPopH, headerH + static_cast<float>(popupLayout_.rows.size()) * effRowH + calGridH + bottomPad);
+        } else if (!popupLayout_.rows.empty()) {
+            const float availRowsH = std::max(std::round(60.0f * dpiScale_), maxPopH - (headerH + sliderBandH + bottomPad));
+            const float minRowH = std::round(20.0f * dpiScale_);
+            effRowH = std::clamp(std::floor(availRowsH / static_cast<float>(popupLayout_.rows.size())), minRowH, rowH);
+            const size_t maxFitRows = std::max<size_t>(1, static_cast<size_t>(std::floor(availRowsH / effRowH)));
+            if (popupLayout_.rows.size() > maxFitRows) {
+                popupLayout_.rows.resize(maxFitRows);
+            }
+            popH = std::min(maxPopH, headerH + sliderBandH + static_cast<float>(popupLayout_.rows.size()) * effRowH + bottomPad);
+        }
+    }
 
     popupLayout_.bounds = RectF{ popLeft, popTop, popLeft + popW, popTop + popH };
 
@@ -1592,14 +1649,14 @@ void TopBarController::rebuildPopupLayout() {
         curY += sliderBandH;
     }
     for (auto& r : popupLayout_.rows) {
-        r.rect = RectF{ popLeft + padX * 0.5f, curY, popLeft + popW - padX * 0.5f, curY + rowH };
-        curY += rowH;
+        r.rect = RectF{ popLeft + padX * 0.5f, curY, popLeft + popW - padX * 0.5f, curY + effRowH };
+        curY += effRowH;
     }
 
     if (openPopup_ == TopBarPopupKind::Calendar) {
-        const float gridTop = curY + std::round(24.0f * dpiScale_); // Leave 24 DIP for weekday header
+        const float gridTop = curY + calHdrH; // Leave header for weekday row
         const float cellW = (popW - padX * 2.0f) / 7.0f;
-        const float cellH = std::round((showLunarOrHol ? 31.0f : 22.0f) * dpiScale_);
+        const float cellH = calCellH;
 
         const bool cacheHit = calCacheValid_ &&
             calCacheViewYear_ == calendarViewYear_ &&

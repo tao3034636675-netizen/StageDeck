@@ -13,12 +13,14 @@
 #include <imm.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <oleauto.h>
 #include <physicalmonitorenumerationapi.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
+#include <wbemidl.h>
 #include <wincodec.h>
 #include <winver.h>
 #include <wlanapi.h>
@@ -30,10 +32,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -53,10 +57,13 @@ constexpr UINT kMsgAppBarCallback = WM_APP + 61;
 constexpr UINT kMsgAsyncMetricsReady = WM_APP + 62;
 constexpr UINT kMsgPopupAnimTick = WM_APP + 63;
 constexpr UINT kMsgPopupDelayTick = WM_APP + 64;
+constexpr UINT kMsgPopupBackdropFrame = WM_APP + 65;
 constexpr CLSID kClsidDesktopWallpaper = { 0xC2CF3110, 0x460E, 0x4FC1, { 0xB9, 0xD0, 0x8A, 0x1C, 0x0C, 0x9C, 0xC4, 0xBD } };
 constexpr CLSID kClsidWicImagingFactory = { 0xCACAF262, 0x9370, 0x4615, { 0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A } };
 constexpr GUID kWic32BppBgra = { 0x6FDDC324, 0x4E03, 0x4BFE, { 0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0F } };
 constexpr CLSID kClsidPolicyConfigClient = { 0x870AF99C, 0x171D, 0x4F9E, { 0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9 } };
+constexpr CLSID kClsidWbemLocator = { 0x4590F811, 0x1D3A, 0x11D0, { 0x89, 0x1F, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24 } };
+constexpr IID kIidWbemLocator = { 0xDC12A687, 0x737F, 0x11CF, { 0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24 } };
 
 MIDL_INTERFACE("f8679f50-850a-41cf-9c72-430f290290c8")
 IPolicyConfig : public IUnknown {
@@ -81,67 +88,246 @@ uint64_t fileTimeToU64(const FILETIME& ft) noexcept {
 
 std::atomic<bool> g_mediaPlayingState{ false };
 
-bool queryGsmtcPlaybackStateSync() {
-    bool playing = false;
+template <typename AsyncOp>
+bool waitAsyncOpWithTimeout(const AsyncOp& op, DWORD timeoutMs) {
+    if (!op) return false;
+    struct WaitState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+    };
+    auto st = std::make_shared<WaitState>();
     try {
-        auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-        if (mgr) {
-            if (auto session = mgr.GetCurrentSession()) {
-                const auto pb = session.GetPlaybackInfo();
-                if (pb) {
-                    playing = (pb.PlaybackStatus() ==
-                        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        op.Completed([st](auto&&, winrt::Windows::Foundation::AsyncStatus) {
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->done = true;
+            }
+            st->cv.notify_one();
+        });
+    } catch (...) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (st->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&]() { return st->done; })) {
+        try {
+            return op.Status() == winrt::Windows::Foundation::AsyncStatus::Completed;
+        } catch (...) {
+            return false;
+        }
+    }
+    try {
+        op.Cancel();
+    } catch (...) {
+    }
+    return false;
+}
+
+// Single persistent WinRT MTA GSMTC coordinator:
+// - Eliminates synchronous RequestAsync().get() stalls inside metricsThread_ and shutdown joins
+// - Eliminates unbounded std::thread(...).detach() thread spawning
+// - Applies exponential timeout backoff (5s..120s) when NPSMSvc ALPC RPC hangs
+class GsmtcCoordinator {
+public:
+    static GsmtcCoordinator& instance() {
+        static GsmtcCoordinator* s = new GsmtcCoordinator();
+        return *s;
+    }
+
+    void setNotifyTarget(HWND barHwnd) {
+        std::lock_guard<std::mutex> lk(mu_);
+        notifyBar_ = barHwnd;
+    }
+
+    void requestRefreshIfDue(bool urgent) {
+        const ULONGLONG now = GetTickCount64();
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) ensureWorkerLocked();
+            if (inCall_) return;
+            if (!urgent && now < backoffUntilMs_) return;
+            const ULONGLONG minInterval = urgent ? 300ull : 2000ull;
+            if (!urgent && (now - lastAttemptTickMs_) < minInterval) return;
+            if (!pendingRefresh_) {
+                pendingRefresh_ = true;
+                wake = true;
+            }
+        }
+        if (wake) cv_.notify_one();
+    }
+
+    void requestPauseIfPlaying() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) ensureWorkerLocked();
+            pendingPauseIfPlaying_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void requestAction(core::TopBarActionId action) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) ensureWorkerLocked();
+            backoffUntilMs_ = 0;
+            pendingAction_ = action;
+        }
+        cv_.notify_one();
+    }
+
+private:
+    GsmtcCoordinator() = default;
+
+    void ensureWorkerLocked() {
+        if (started_) return;
+        started_ = true;
+        worker_ = std::thread([this]() { workerLoop(); });
+    }
+
+    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager acquireManager(
+        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& cachedMgr) {
+        if (cachedMgr) return cachedMgr;
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG bo = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            bo = backoffUntilMs_;
+        }
+        if (now < bo) return nullptr;
+
+        try {
+            auto op = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+            if (waitAsyncOpWithTimeout(op, 1500)) {
+                cachedMgr = op.GetResults();
+                std::lock_guard<std::mutex> lk(mu_);
+                consecutiveTimeouts_ = 0;
+                backoffUntilMs_ = 0;
+                return cachedMgr;
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            ++consecutiveTimeouts_;
+            const int shift = std::min(consecutiveTimeouts_ - 1, 5);
+            const ULONGLONG backoffMs = std::min<ULONGLONG>(120000ull, 5000ull << shift);
+            backoffUntilMs_ = GetTickCount64() + backoffMs;
+            if (consecutiveTimeouts_ == 1 || consecutiveTimeouts_ == 3 || (consecutiveTimeouts_ % 10) == 0) {
+                SD_LOG_WARN("topbar", "GSMTC RequestAsync timed out (count=%d, backoff=%llums); backing off",
+                    consecutiveTimeouts_, static_cast<unsigned long long>(backoffMs));
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++consecutiveTimeouts_;
+            backoffUntilMs_ = GetTickCount64() + 15000ull;
+        }
+        return nullptr;
+    }
+
+    void workerLoop() {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        } catch (...) {
+        }
+        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager cachedMgr{ nullptr };
+
+        for (;;) {
+            bool doRefresh = false;
+            bool doPause = false;
+            std::optional<core::TopBarActionId> action;
+            HWND notifyHwnd = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                inCall_ = false;
+                cv_.wait(lk, [&]() {
+                    return pendingRefresh_ || pendingPauseIfPlaying_ || pendingAction_.has_value();
+                });
+                doRefresh = pendingRefresh_;
+                doPause = pendingPauseIfPlaying_;
+                action = pendingAction_;
+                pendingRefresh_ = false;
+                pendingPauseIfPlaying_ = false;
+                pendingAction_.reset();
+                lastAttemptTickMs_ = GetTickCount64();
+                notifyHwnd = notifyBar_;
+                inCall_ = true;
+            }
+
+            const bool prevPlaying = g_mediaPlayingState.load(std::memory_order_acquire);
+            bool nextPlaying = prevPlaying;
+            bool updatedState = false;
+
+            auto mgr = acquireManager(cachedMgr);
+            if (!mgr) {
+                nextPlaying = false;
+                updatedState = true;
+            } else {
+                try {
+                    auto session = mgr.GetCurrentSession();
+                    if (!session) {
+                        nextPlaying = false;
+                        updatedState = true;
+                    } else {
+                        if (doPause) {
+                            auto pb = session.GetPlaybackInfo();
+                            if (pb && pb.PlaybackStatus() ==
+                                winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                                waitAsyncOpWithTimeout(session.TryPauseAsync(), 1500);
+                            }
+                        }
+                        if (action.has_value()) {
+                            if (*action == core::TopBarActionId::MediaPrev) {
+                                waitAsyncOpWithTimeout(session.TrySkipPreviousAsync(), 1500);
+                            } else if (*action == core::TopBarActionId::MediaPlayPause) {
+                                waitAsyncOpWithTimeout(session.TryTogglePlayPauseAsync(), 1500);
+                            } else if (*action == core::TopBarActionId::MediaNext) {
+                                waitAsyncOpWithTimeout(session.TrySkipNextAsync(), 1500);
+                            }
+                        }
+                        if (doRefresh || doPause || action.has_value()) {
+                            if (auto pb = session.GetPlaybackInfo()) {
+                                nextPlaying = (pb.PlaybackStatus() ==
+                                    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                            } else {
+                                nextPlaying = false;
+                            }
+                            updatedState = true;
+                        }
+                    }
+                } catch (...) {
+                    cachedMgr = nullptr;
+                    nextPlaying = false;
+                    updatedState = true;
+                }
+            }
+
+            if (updatedState) {
+                g_mediaPlayingState.store(nextPlaying, std::memory_order_release);
+                if (nextPlaying != prevPlaying && notifyHwnd && IsWindow(notifyHwnd)) {
+                    PostMessageW(notifyHwnd, kMsgAsyncMetricsReady, 0, 0);
                 }
             }
         }
-    } catch (...) {
     }
-    g_mediaPlayingState.store(playing, std::memory_order_release);
-    return playing;
-}
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool started_ = false;
+    bool inCall_ = false;
+    bool pendingRefresh_ = false;
+    bool pendingPauseIfPlaying_ = false;
+    std::optional<core::TopBarActionId> pendingAction_;
+    ULONGLONG lastAttemptTickMs_ = 0;
+    ULONGLONG backoffUntilMs_ = 0;
+    int consecutiveTimeouts_ = 0;
+    HWND notifyBar_ = nullptr;
+};
 
 void pauseGsmtcIfPlaying() {
-    std::thread([]() {
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            if (!mgr) return;
-            auto session = mgr.GetCurrentSession();
-            if (!session) return;
-            const auto pb = session.GetPlaybackInfo();
-            if (pb && pb.PlaybackStatus() ==
-                winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                session.TryPauseAsync().get();
-                g_mediaPlayingState.store(false, std::memory_order_release);
-            }
-        } catch (...) {
-        }
-    }).detach();
+    GsmtcCoordinator::instance().requestPauseIfPlaying();
 }
 
 void triggerGsmtcAction(core::TopBarActionId action) {
-    std::thread([action]() {
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            if (!mgr) return;
-            auto session = mgr.GetCurrentSession();
-            if (!session) return;
-            if (action == core::TopBarActionId::MediaPrev) {
-                session.TrySkipPreviousAsync().get();
-            } else if (action == core::TopBarActionId::MediaPlayPause) {
-                session.TryTogglePlayPauseAsync().get();
-            } else if (action == core::TopBarActionId::MediaNext) {
-                session.TrySkipNextAsync().get();
-            }
-            if (auto pb = session.GetPlaybackInfo()) {
-                g_mediaPlayingState.store(
-                    pb.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
-                    std::memory_order_release);
-            }
-        } catch (...) {
-        }
-    }).detach();
+    GsmtcCoordinator::instance().requestAction(action);
 }
 
 bool queryHibernateSupported() noexcept {
@@ -196,8 +382,26 @@ void probeWifiSnapshot(core::TopBarMetrics& m, bool includeNetworks) {
     m.wifiConnected = false;
     m.wifiSsid.clear();
     m.wifiSignalPercent = 0;
-    const GUID ifGuid = ifList->InterfaceInfo[0].InterfaceGuid;
-    if (ifList->InterfaceInfo[0].isState == wlan_interface_state_connected) {
+
+    // Pick the connected WLAN interface if multiple adapters exist (e.g. onboard + USB/virtual),
+    // otherwise prefer the first ready interface before falling back to index 0.
+    DWORD chosenIdx = 0;
+    bool foundConnected = false;
+    bool foundReady = false;
+    for (DWORD idx = 0; idx < ifList->dwNumberOfItems; ++idx) {
+        const auto st = ifList->InterfaceInfo[idx].isState;
+        if (st == wlan_interface_state_connected) {
+            chosenIdx = idx;
+            foundConnected = true;
+            break;
+        }
+        if (!foundReady && st != wlan_interface_state_not_ready) {
+            chosenIdx = idx;
+            foundReady = true;
+        }
+    }
+    const GUID ifGuid = ifList->InterfaceInfo[chosenIdx].InterfaceGuid;
+    if (foundConnected || ifList->InterfaceInfo[chosenIdx].isState == wlan_interface_state_connected) {
         DWORD sz = 0;
         PWLAN_CONNECTION_ATTRIBUTES conn = nullptr;
         if (pQuery(client, &ifGuid, wlan_intf_opcode_current_connection, nullptr, &sz,
@@ -229,18 +433,41 @@ void probeWifiSnapshot(core::TopBarMetrics& m, bool includeNetworks) {
                 ssidW.resize(static_cast<size_t>(wLen));
                 MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(n.dot11Ssid.ucSSID),
                     static_cast<int>(n.dot11Ssid.uSSIDLength), ssidW.data(), wLen);
-                bool dup = false;
-                for (const auto& ex : m.wifiNetworks) {
-                    if (ex.ssid == ssidW) { dup = true; break; }
+                std::wstring profW = n.strProfileName;
+                const int sig = static_cast<int>(n.wlanSignalQuality);
+                const bool sec = (n.bSecurityEnabled != FALSE);
+                const bool isConn = (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
+                bool merged = false;
+                for (auto& ex : m.wifiNetworks) {
+                    if (ex.ssid == ssidW) {
+                        if (isConn && !ex.connected) {
+                            ex.connected = true;
+                            ex.signalPercent = sig;
+                            ex.secured = sec;
+                            if (!profW.empty()) ex.profileName = std::move(profW);
+                        } else {
+                            if (sig > ex.signalPercent) ex.signalPercent = sig;
+                            if (ex.profileName.empty() && !profW.empty()) ex.profileName = std::move(profW);
+                        }
+                        merged = true;
+                        break;
+                    }
                 }
-                if (dup) continue;
+                if (merged) continue;
                 m.wifiNetworks.push_back(core::TopBarWifiNetwork{
-                    ssidW,
-                    static_cast<int>(n.wlanSignalQuality),
-                    n.bSecurityEnabled != FALSE,
-                    (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0,
+                    std::move(ssidW),
+                    sig,
+                    sec,
+                    isConn,
+                    std::move(profW),
                 });
             }
+            std::sort(m.wifiNetworks.begin(), m.wifiNetworks.end(),
+                [](const core::TopBarWifiNetwork& a, const core::TopBarWifiNetwork& b) {
+                    if (a.connected != b.connected) return a.connected;
+                    if (!a.profileName.empty() != !b.profileName.empty()) return !a.profileName.empty();
+                    return a.signalPercent > b.signalPercent;
+                });
             pFree(netList);
         }
     }
@@ -248,9 +475,9 @@ void probeWifiSnapshot(core::TopBarMetrics& m, bool includeNetworks) {
     pClose(client, nullptr);
 }
 
-void executeWifiDisconnectOrConnect(bool connect, const std::wstring& targetSsid) {
+bool executeWifiDisconnectOrConnect(bool connect, const std::wstring& targetProfile) {
     static HMODULE hWlan = LoadLibraryW(L"wlanapi.dll");
-    if (!hWlan) return;
+    if (!hWlan) return false;
     using PFN_WlanOpenHandle = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
     using PFN_WlanCloseHandle = DWORD(WINAPI*)(HANDLE, PVOID);
     using PFN_WlanEnumInterfaces = DWORD(WINAPI*)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
@@ -263,31 +490,69 @@ void executeWifiDisconnectOrConnect(bool connect, const std::wstring& targetSsid
     static auto pConn = reinterpret_cast<PFN_WlanConnect>(GetProcAddress(hWlan, "WlanConnect"));
     static auto pDisc = reinterpret_cast<PFN_WlanDisconnect>(GetProcAddress(hWlan, "WlanDisconnect"));
     static auto pFree = reinterpret_cast<PFN_WlanFreeMemory>(GetProcAddress(hWlan, "WlanFreeMemory"));
-    if (!pOpen || !pClose || !pEnum || !pConn || !pDisc || !pFree) return;
+    if (!pOpen || !pClose || !pEnum || !pConn || !pDisc || !pFree) return false;
 
     DWORD neg = 0;
     HANDLE client = nullptr;
-    if (pOpen(2, nullptr, &neg, &client) != ERROR_SUCCESS || !client) return;
+    if (pOpen(2, nullptr, &neg, &client) != ERROR_SUCCESS || !client) return false;
+    bool ok = false;
     PWLAN_INTERFACE_INFO_LIST ifList = nullptr;
     if (pEnum(client, nullptr, &ifList) == ERROR_SUCCESS && ifList && ifList->dwNumberOfItems > 0) {
-        const GUID ifGuid = ifList->InterfaceInfo[0].InterfaceGuid;
+        DWORD chosenIdx = 0;
+        bool foundReady = false;
+        for (DWORD idx = 0; idx < ifList->dwNumberOfItems; ++idx) {
+            const auto st = ifList->InterfaceInfo[idx].isState;
+            if (st == wlan_interface_state_connected) {
+                chosenIdx = idx;
+                break;
+            }
+            if (!foundReady && st != wlan_interface_state_not_ready) {
+                chosenIdx = idx;
+                foundReady = true;
+            }
+        }
+        const GUID ifGuid = ifList->InterfaceInfo[chosenIdx].InterfaceGuid;
         if (!connect) {
-            pDisc(client, &ifGuid, nullptr);
-        } else if (!targetSsid.empty()) {
+            ok = (pDisc(client, &ifGuid, nullptr) == ERROR_SUCCESS);
+        } else if (!targetProfile.empty()) {
             WLAN_CONNECTION_PARAMETERS cp{};
             cp.wlanConnectionMode = wlan_connection_mode_profile;
-            cp.strProfile = targetSsid.c_str();
+            cp.strProfile = targetProfile.c_str();
             cp.dot11BssType = dot11_BSS_type_any;
-            pConn(client, &ifGuid, &cp, nullptr);
+            ok = (pConn(client, &ifGuid, &cp, nullptr) == ERROR_SUCCESS);
         }
     }
     if (ifList) pFree(ifList);
     pClose(client, nullptr);
+    return ok;
 }
 
 void probeBluetoothSnapshot(core::TopBarMetrics& m, bool includeDevices) {
+    m.hasBluetooth = false;
+    m.bluetoothEnabled = false;
+
+    // 1. Query WinRT Radio API first: detects Bluetooth adapters even when powered OFF
+    // (legacy BluetoothFindFirstRadio returns NULL when the Bluetooth radio is OFF).
+    bool winrtFoundBt = false;
+    try {
+        auto op = winrt::Windows::Devices::Radios::Radio::GetRadiosAsync();
+        if (waitAsyncOpWithTimeout(op, 1200)) {
+            auto radios = op.GetResults();
+            for (const auto& r : radios) {
+                if (r.Kind() == winrt::Windows::Devices::Radios::RadioKind::Bluetooth) {
+                    winrtFoundBt = true;
+                    m.hasBluetooth = true;
+                    if (r.State() == winrt::Windows::Devices::Radios::RadioState::On) {
+                        m.bluetoothEnabled = true;
+                    }
+                }
+            }
+        }
+    } catch (...) {
+    }
+
     static HMODULE hBt = LoadLibraryW(L"bthprops.cpl");
-    if (!hBt) { m.hasBluetooth = false; return; }
+    if (!hBt) return;
     using PFN_FindFirstRadio = HBLUETOOTH_RADIO_FIND(WINAPI*)(const BLUETOOTH_FIND_RADIO_PARAMS*, HANDLE*);
     using PFN_FindRadioClose = BOOL(WINAPI*)(HBLUETOOTH_RADIO_FIND);
     using PFN_IsConnectable = BOOL(WINAPI*)(HANDLE);
@@ -300,22 +565,20 @@ void probeBluetoothSnapshot(core::TopBarMetrics& m, bool includeDevices) {
     static auto pFindDev = reinterpret_cast<PFN_FindFirstDev>(GetProcAddress(hBt, "BluetoothFindFirstDevice"));
     static auto pNextDev = reinterpret_cast<PFN_FindNextDev>(GetProcAddress(hBt, "BluetoothFindNextDevice"));
     static auto pCloseDevFind = reinterpret_cast<PFN_FindDevClose>(GetProcAddress(hBt, "BluetoothFindDeviceClose"));
-    if (!pFindRadio || !pCloseRadioFind) { m.hasBluetooth = false; return; }
 
-    BLUETOOTH_FIND_RADIO_PARAMS frp{ sizeof(frp) };
-    HANDLE hRadio = nullptr;
-    HBLUETOOTH_RADIO_FIND hFind = pFindRadio(&frp, &hRadio);
-    if (!hFind) {
-        m.hasBluetooth = false;
-        m.bluetoothEnabled = false;
-        return;
+    if (!winrtFoundBt && pFindRadio && pCloseRadioFind) {
+        BLUETOOTH_FIND_RADIO_PARAMS frp{ sizeof(frp) };
+        HANDLE hRadio = nullptr;
+        HBLUETOOTH_RADIO_FIND hFind = pFindRadio(&frp, &hRadio);
+        if (hFind) {
+            m.hasBluetooth = true;
+            m.bluetoothEnabled = hRadio ? (!pIsConn || pIsConn(hRadio) != FALSE) : true;
+            if (hRadio) CloseHandle(hRadio);
+            pCloseRadioFind(hFind);
+        }
     }
-    m.hasBluetooth = true;
-    m.bluetoothEnabled = hRadio ? (!pIsConn || pIsConn(hRadio) != FALSE) : true;
-    if (hRadio) CloseHandle(hRadio);
-    pCloseRadioFind(hFind);
 
-    if (includeDevices && pFindDev && pNextDev && pCloseDevFind) {
+    if (m.hasBluetooth && m.bluetoothEnabled && includeDevices && pFindDev && pNextDev && pCloseDevFind) {
         m.bluetoothDevices.clear();
         BLUETOOTH_DEVICE_SEARCH_PARAMS dsp{};
         dsp.dwSize = sizeof(dsp);
@@ -335,116 +598,235 @@ void probeBluetoothSnapshot(core::TopBarMetrics& m, bool includeDevices) {
             } while (pNextDev(hDevFind, &bdi) && m.bluetoothDevices.size() < 8);
             pCloseDevFind(hDevFind);
         }
+    } else if (!m.bluetoothEnabled && includeDevices) {
+        m.bluetoothDevices.clear();
     }
 }
 
-void toggleBluetoothRadioAsync(bool targetOn) {
-    std::thread([targetOn]() {
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto status = winrt::Windows::Devices::Radios::Radio::RequestAccessAsync().get();
-            if (status != winrt::Windows::Devices::Radios::RadioAccessStatus::Allowed) return;
-            auto radios = winrt::Windows::Devices::Radios::Radio::GetRadiosAsync().get();
-            for (const auto& r : radios) {
-                if (r.Kind() == winrt::Windows::Devices::Radios::RadioKind::Bluetooth) {
-                    r.SetStateAsync(targetOn
-                        ? winrt::Windows::Devices::Radios::RadioState::On
-                        : winrt::Windows::Devices::Radios::RadioState::Off).get();
+bool setBluetoothRadioOnWorker(bool targetOn) {
+    try {
+        auto accOp = winrt::Windows::Devices::Radios::Radio::RequestAccessAsync();
+        if (!waitAsyncOpWithTimeout(accOp, 1500)) return false;
+        if (accOp.GetResults() != winrt::Windows::Devices::Radios::RadioAccessStatus::Allowed) return false;
+        auto getOp = winrt::Windows::Devices::Radios::Radio::GetRadiosAsync();
+        if (!waitAsyncOpWithTimeout(getOp, 1500)) return false;
+        auto radios = getOp.GetResults();
+        bool changed = false;
+        for (const auto& r : radios) {
+            if (r.Kind() == winrt::Windows::Devices::Radios::RadioKind::Bluetooth) {
+                auto setOp = r.SetStateAsync(targetOn
+                    ? winrt::Windows::Devices::Radios::RadioState::On
+                    : winrt::Windows::Devices::Radios::RadioState::Off);
+                if (waitAsyncOpWithTimeout(setOp, 2000)) {
+                    changed = true;
                 }
             }
-        } catch (...) {
         }
-    }).detach();
-}
-
-void probeMonitorBrightness(HMONITOR mon, bool& outSupported, int& outPercent) {
-    outSupported = false;
-    static HMODULE hDxva = LoadLibraryW(L"dxva2.dll");
-    if (!hDxva || !mon) return;
-    using PFN_GetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
-    using PFN_GetMons = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
-    using PFN_GetBrt = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
-    using PFN_DestroyMons = BOOL(WINAPI*)(DWORD, LPPHYSICAL_MONITOR);
-    static auto pGetNum = reinterpret_cast<PFN_GetNum>(GetProcAddress(hDxva, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
-    static auto pGetMons = reinterpret_cast<PFN_GetMons>(GetProcAddress(hDxva, "GetPhysicalMonitorsFromHMONITOR"));
-    static auto pGetBrt = reinterpret_cast<PFN_GetBrt>(GetProcAddress(hDxva, "GetMonitorBrightness"));
-    static auto pDestroy = reinterpret_cast<PFN_DestroyMons>(GetProcAddress(hDxva, "DestroyPhysicalMonitors"));
-    if (!pGetNum || !pGetMons || !pGetBrt || !pDestroy) return;
-
-    DWORD num = 0;
-    if (!pGetNum(mon, &num) || num == 0) return;
-    std::vector<PHYSICAL_MONITOR> pms(num);
-    if (!pGetMons(mon, num, pms.data())) return;
-    DWORD minB = 0, curB = 0, maxB = 0;
-    if (pGetBrt(pms[0].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-        outSupported = true;
-        outPercent = std::clamp<int>(static_cast<int>(((curB - minB) * 100u) / (maxB - minB)), 0, 100);
+        return changed;
+    } catch (...) {
+        return false;
     }
-    pDestroy(num, pms.data());
 }
 
-int adjustMonitorBrightness(HMONITOR mon, int deltaPercent) {
-    static HMODULE hDxva = LoadLibraryW(L"dxva2.dll");
-    if (!hDxva || !mon) return -1;
-    using PFN_GetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
-    using PFN_GetMons = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
-    using PFN_GetBrt = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
-    using PFN_SetBrt = BOOL(WINAPI*)(HANDLE, DWORD);
-    using PFN_DestroyMons = BOOL(WINAPI*)(DWORD, LPPHYSICAL_MONITOR);
-    static auto pGetNum = reinterpret_cast<PFN_GetNum>(GetProcAddress(hDxva, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
-    static auto pGetMons = reinterpret_cast<PFN_GetMons>(GetProcAddress(hDxva, "GetPhysicalMonitorsFromHMONITOR"));
-    static auto pGetBrt = reinterpret_cast<PFN_GetBrt>(GetProcAddress(hDxva, "GetMonitorBrightness"));
-    static auto pSetBrt = reinterpret_cast<PFN_SetBrt>(GetProcAddress(hDxva, "SetMonitorBrightness"));
-    static auto pDestroy = reinterpret_cast<PFN_DestroyMons>(GetProcAddress(hDxva, "DestroyPhysicalMonitors"));
-    if (!pGetNum || !pGetMons || !pGetBrt || !pSetBrt || !pDestroy) return -1;
+enum class WmiBrightnessSupport { Unknown, Supported, Unsupported };
 
-    DWORD num = 0;
-    if (!pGetNum(mon, &num) || num == 0) return -1;
-    std::vector<PHYSICAL_MONITOR> pms(num);
-    if (!pGetMons(mon, num, pms.data())) return -1;
+bool probeWmiLaptopBrightness(int& outPercent) {
+    IWbemLocator* locator = nullptr;
+    if (FAILED(CoCreateInstance(kClsidWbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+            kIidWbemLocator, reinterpret_cast<void**>(&locator))) || !locator) {
+        return false;
+    }
+    BSTR ns = SysAllocString(L"ROOT\\WMI");
+    IWbemServices* svc = nullptr;
+    HRESULT hr = ns ? locator->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc) : E_OUTOFMEMORY;
+    if (ns) SysFreeString(ns);
+    locator->Release();
+    if (FAILED(hr) || !svc) return false;
+
+    CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+
+    BSTR lang = SysAllocString(L"WQL");
+    BSTR q = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness");
+    IEnumWbemClassObject* enumerator = nullptr;
+    bool ok = false;
+    if (lang && q && SUCCEEDED(svc->ExecQuery(lang, q,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &enumerator)) && enumerator) {
+        IWbemClassObject* obj = nullptr;
+        ULONG ret = 0;
+        if (SUCCEEDED(enumerator->Next(500, 1, &obj, &ret)) && ret == 1 && obj) {
+            VARIANT vt{};
+            VariantInit(&vt);
+            if (SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &vt, nullptr, nullptr))) {
+                if (vt.vt == VT_UI1) {
+                    outPercent = std::clamp<int>(static_cast<int>(vt.bVal), 0, 100);
+                    ok = true;
+                } else if (vt.vt == VT_I4 || vt.vt == VT_UI4) {
+                    outPercent = std::clamp<int>(static_cast<int>(vt.lVal), 0, 100);
+                    ok = true;
+                }
+            }
+            VariantClear(&vt);
+            obj->Release();
+        }
+        enumerator->Release();
+    }
+    if (lang) SysFreeString(lang);
+    if (q) SysFreeString(q);
+    svc->Release();
+    return ok;
+}
+
+int setWmiLaptopBrightness(int targetPercent) {
+    const int clamped = std::clamp(targetPercent, 0, 100);
+    IWbemLocator* locator = nullptr;
+    if (FAILED(CoCreateInstance(kClsidWbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+            kIidWbemLocator, reinterpret_cast<void**>(&locator))) || !locator) {
+        return -1;
+    }
+    BSTR ns = SysAllocString(L"ROOT\\WMI");
+    IWbemServices* svc = nullptr;
+    HRESULT hr = ns ? locator->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc) : E_OUTOFMEMORY;
+    if (ns) SysFreeString(ns);
+    locator->Release();
+    if (FAILED(hr) || !svc) return -1;
+
+    CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+
     int resultPct = -1;
-    DWORD minB = 0, curB = 0, maxB = 0;
-    if (pGetBrt(pms[0].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-        const int curPct = static_cast<int>(((curB - minB) * 100u) / (maxB - minB));
-        const int nextPct = std::clamp(curPct + deltaPercent, 0, 100);
-        const DWORD nextVal = minB + (static_cast<DWORD>(nextPct) * (maxB - minB) + 50u) / 100u;
-        if (pSetBrt(pms[0].hPhysicalMonitor, nextVal)) {
-            resultPct = nextPct;
+    BSTR clsName = SysAllocString(L"WmiMonitorBrightnessMethods");
+    IWbemClassObject* clsObj = nullptr;
+    if (clsName && SUCCEEDED(svc->GetObject(clsName, 0, nullptr, &clsObj, nullptr)) && clsObj) {
+        IWbemClassObject* inDef = nullptr;
+        if (SUCCEEDED(clsObj->GetMethod(L"WmiSetBrightness", 0, &inDef, nullptr)) && inDef) {
+            BSTR lang = SysAllocString(L"WQL");
+            BSTR q = SysAllocString(L"SELECT __PATH FROM WmiMonitorBrightnessMethods");
+            IEnumWbemClassObject* enumerator = nullptr;
+            if (lang && q && SUCCEEDED(svc->ExecQuery(lang, q,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &enumerator)) && enumerator) {
+                IWbemClassObject* inst = nullptr;
+                ULONG ret = 0;
+                if (SUCCEEDED(enumerator->Next(500, 1, &inst, &ret)) && ret == 1 && inst) {
+                    VARIANT vtPath{};
+                    VariantInit(&vtPath);
+                    if (SUCCEEDED(inst->Get(L"__PATH", 0, &vtPath, nullptr, nullptr)) &&
+                        vtPath.vt == VT_BSTR && vtPath.bstrVal) {
+                        IWbemClassObject* inInst = nullptr;
+                        if (SUCCEEDED(inDef->SpawnInstance(0, &inInst)) && inInst) {
+                            VARIANT vtTimeout{};
+                            VariantInit(&vtTimeout);
+                            vtTimeout.vt = VT_I4;
+                            vtTimeout.lVal = 1;
+                            inInst->Put(L"Timeout", 0, &vtTimeout, 0);
+
+                            VARIANT vtBrt{};
+                            VariantInit(&vtBrt);
+                            vtBrt.vt = VT_UI1;
+                            vtBrt.bVal = static_cast<BYTE>(clamped);
+                            inInst->Put(L"Brightness", 0, &vtBrt, 0);
+
+                            BSTR methName = SysAllocString(L"WmiSetBrightness");
+                            if (methName) {
+                                if (SUCCEEDED(svc->ExecMethod(vtPath.bstrVal, methName, 0, nullptr, inInst, nullptr, nullptr))) {
+                                    resultPct = clamped;
+                                }
+                                SysFreeString(methName);
+                            }
+                            inInst->Release();
+                        }
+                    }
+                    VariantClear(&vtPath);
+                    inst->Release();
+                }
+                enumerator->Release();
+            }
+            if (lang) SysFreeString(lang);
+            if (q) SysFreeString(q);
+            inDef->Release();
         }
+        clsObj->Release();
     }
-    pDestroy(num, pms.data());
+    if (clsName) SysFreeString(clsName);
+    svc->Release();
     return resultPct;
 }
 
-int setMonitorBrightness(HMONITOR mon, int targetPercent) {
+void probeMonitorBrightness(HMONITOR mon, bool& outSupported, int& outPercent, WmiBrightnessSupport& wmiState) {
+    outSupported = false;
     static HMODULE hDxva = LoadLibraryW(L"dxva2.dll");
-    if (!hDxva || !mon) return -1;
-    using PFN_GetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
-    using PFN_GetMons = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
-    using PFN_GetBrt = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
-    using PFN_SetBrt = BOOL(WINAPI*)(HANDLE, DWORD);
-    using PFN_DestroyMons = BOOL(WINAPI*)(DWORD, LPPHYSICAL_MONITOR);
-    static auto pGetNum = reinterpret_cast<PFN_GetNum>(GetProcAddress(hDxva, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
-    static auto pGetMons = reinterpret_cast<PFN_GetMons>(GetProcAddress(hDxva, "GetPhysicalMonitorsFromHMONITOR"));
-    static auto pGetBrt = reinterpret_cast<PFN_GetBrt>(GetProcAddress(hDxva, "GetMonitorBrightness"));
-    static auto pSetBrt = reinterpret_cast<PFN_SetBrt>(GetProcAddress(hDxva, "SetMonitorBrightness"));
-    static auto pDestroy = reinterpret_cast<PFN_DestroyMons>(GetProcAddress(hDxva, "DestroyPhysicalMonitors"));
-    if (!pGetNum || !pGetMons || !pGetBrt || !pSetBrt || !pDestroy) return -1;
-
-    DWORD num = 0;
-    if (!pGetNum(mon, &num) || num == 0) return -1;
-    std::vector<PHYSICAL_MONITOR> pms(num);
-    if (!pGetMons(mon, num, pms.data())) return -1;
-    int resultPct = -1;
-    DWORD minB = 0, curB = 0, maxB = 0;
-    if (pGetBrt(pms[0].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-        const int nextPct = std::clamp(targetPercent, 0, 100);
-        const DWORD nextVal = minB + (static_cast<DWORD>(nextPct) * (maxB - minB) + 50u) / 100u;
-        if (pSetBrt(pms[0].hPhysicalMonitor, nextVal)) {
-            resultPct = nextPct;
+    if (hDxva && mon) {
+        using PFN_GetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
+        using PFN_GetMons = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
+        using PFN_GetBrt = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+        using PFN_DestroyMons = BOOL(WINAPI*)(DWORD, LPPHYSICAL_MONITOR);
+        static auto pGetNum = reinterpret_cast<PFN_GetNum>(GetProcAddress(hDxva, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
+        static auto pGetMons = reinterpret_cast<PFN_GetMons>(GetProcAddress(hDxva, "GetPhysicalMonitorsFromHMONITOR"));
+        static auto pGetBrt = reinterpret_cast<PFN_GetBrt>(GetProcAddress(hDxva, "GetMonitorBrightness"));
+        static auto pDestroy = reinterpret_cast<PFN_DestroyMons>(GetProcAddress(hDxva, "DestroyPhysicalMonitors"));
+        if (pGetNum && pGetMons && pGetBrt && pDestroy) {
+            DWORD num = 0;
+            if (pGetNum(mon, &num) && num > 0) {
+                std::vector<PHYSICAL_MONITOR> pms(num);
+                if (pGetMons(mon, num, pms.data())) {
+                    DWORD minB = 0, curB = 0, maxB = 0;
+                    if (pGetBrt(pms[0].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                        outSupported = true;
+                        outPercent = std::clamp<int>(static_cast<int>(((curB - minB) * 100u) / (maxB - minB)), 0, 100);
+                    }
+                    pDestroy(num, pms.data());
+                }
+            }
         }
     }
-    pDestroy(num, pms.data());
+    if (!outSupported && wmiState != WmiBrightnessSupport::Unsupported) {
+        int wmiPct = outPercent;
+        if (probeWmiLaptopBrightness(wmiPct)) {
+            wmiState = WmiBrightnessSupport::Supported;
+            outSupported = true;
+            outPercent = wmiPct;
+        } else {
+            wmiState = WmiBrightnessSupport::Unsupported;
+        }
+    }
+}
+
+int setMonitorBrightness(HMONITOR mon, int targetPercent, WmiBrightnessSupport& wmiState) {
+    static HMODULE hDxva = LoadLibraryW(L"dxva2.dll");
+    int resultPct = -1;
+    if (hDxva && mon) {
+        using PFN_GetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
+        using PFN_GetMons = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
+        using PFN_GetBrt = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+        using PFN_SetBrt = BOOL(WINAPI*)(HANDLE, DWORD);
+        using PFN_DestroyMons = BOOL(WINAPI*)(DWORD, LPPHYSICAL_MONITOR);
+        static auto pGetNum = reinterpret_cast<PFN_GetNum>(GetProcAddress(hDxva, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
+        static auto pGetMons = reinterpret_cast<PFN_GetMons>(GetProcAddress(hDxva, "GetPhysicalMonitorsFromHMONITOR"));
+        static auto pGetBrt = reinterpret_cast<PFN_GetBrt>(GetProcAddress(hDxva, "GetMonitorBrightness"));
+        static auto pSetBrt = reinterpret_cast<PFN_SetBrt>(GetProcAddress(hDxva, "SetMonitorBrightness"));
+        static auto pDestroy = reinterpret_cast<PFN_DestroyMons>(GetProcAddress(hDxva, "DestroyPhysicalMonitors"));
+        if (pGetNum && pGetMons && pGetBrt && pSetBrt && pDestroy) {
+            DWORD num = 0;
+            if (pGetNum(mon, &num) && num > 0) {
+                std::vector<PHYSICAL_MONITOR> pms(num);
+                if (pGetMons(mon, num, pms.data())) {
+                    DWORD minB = 0, curB = 0, maxB = 0;
+                    if (pGetBrt(pms[0].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                        const int nextPct = std::clamp(targetPercent, 0, 100);
+                        const DWORD nextVal = minB + (static_cast<DWORD>(nextPct) * (maxB - minB) + 50u) / 100u;
+                        if (pSetBrt(pms[0].hPhysicalMonitor, nextVal)) {
+                            resultPct = nextPct;
+                        }
+                    }
+                    pDestroy(num, pms.data());
+                }
+            }
+        }
+    }
+    if (resultPct < 0 && wmiState != WmiBrightnessSupport::Unsupported) {
+        resultPct = setWmiLaptopBrightness(targetPercent);
+        if (resultPct >= 0) wmiState = WmiBrightnessSupport::Supported;
+    }
     return resultPct;
 }
 
@@ -731,6 +1113,7 @@ struct TopBarOverlay::AudioEndpointCache {
     }
 
     bool writeState(int newPercent, bool toggleMute, bool setMuteExplicit, bool explicitMuteVal) noexcept {
+        refreshIfDefaultChanged();
         IAudioEndpointVolume* vol = ensure();
         if (!vol) return false;
         if (newPercent >= 0) {
@@ -904,10 +1287,15 @@ std::wstring TopBarOverlay::resolveFriendlyAppNameFromMeta(
 
 bool TopBarOverlay::start(const RECT& monitorRect, float dpiScale, TopBarCallbacks callbacks, bool allowCapture) {
     stop();
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    comInitialized_ = SUCCEEDED(comHr);
+
     monitorRect_ = monitorRect;
     dpiScale_ = std::max(0.5f, dpiScale);
     callbacks_ = std::move(callbacks);
     allowCapture_ = allowCapture;
+    popupExcludeFromCaptureOk_ = false;
+    popupLiveBackdropOn_ = false;
 
     const float screenW = static_cast<float>(std::max<LONG>(640, monitorRect_.right - monitorRect_.left));
     const float screenH = static_cast<float>(std::max<LONG>(480, monitorRect_.bottom - monitorRect_.top));
@@ -962,7 +1350,7 @@ bool TopBarOverlay::start(const RECT& monitorRect, float dpiScale, TopBarCallbac
 
     if (!allowCapture_) {
         SetWindowDisplayAffinity(barHwnd_, WDA_EXCLUDEFROMCAPTURE);
-        SetWindowDisplayAffinity(popupHwnd_, WDA_EXCLUDEFROMCAPTURE);
+        popupExcludeFromCaptureOk_ = (SetWindowDisplayAffinity(popupHwnd_, WDA_EXCLUDEFROMCAPTURE) != FALSE);
     }
 
     renderer_.initialize();
@@ -970,6 +1358,7 @@ bool TopBarOverlay::start(const RECT& monitorRect, float dpiScale, TopBarCallbac
     renderer_.attachWindowSurface(barHwnd_, static_cast<int>(screenW), barH, false, !controller_.useDarkForeground());
     renderer_.attachWindowSurface(popupHwnd_, 320, 240, true, !controller_.useDarkForeground());
     popupPacer_.start(popupHwnd_, kMsgPopupAnimTick, kMsgPopupDelayTick);
+    GsmtcCoordinator::instance().setNotifyTarget(barHwnd_);
 
     lastPopupKind_ = core::TopBarPopupKind::None;
     lastCapturedPopRect_ = RECT{};
@@ -1067,7 +1456,46 @@ void TopBarOverlay::syncAppBarState() {
     SHAppBarMessage(ABM_SETPOS, &abd);
 }
 
+void TopBarOverlay::updateMonitorMetrics(const RECT& monitorRect, float dpiScale) {
+    const float nextDpi = std::max(0.5f, dpiScale);
+    const bool rectChanged = !EqualRect(&monitorRect, &monitorRect_);
+    const bool dpiChanged = std::fabs(nextDpi - dpiScale_) > 0.005f;
+    if (!rectChanged && !dpiChanged) return;
+
+    monitorRect_ = monitorRect;
+    dpiScale_ = nextDpi;
+    const float screenW = static_cast<float>(std::max<LONG>(640, monitorRect_.right - monitorRect_.left));
+    const float screenH = static_cast<float>(std::max<LONG>(480, monitorRect_.bottom - monitorRect_.top));
+    controller_.setConfig(controller_.config(), screenW, screenH, dpiScale_);
+
+    {
+        std::lock_guard<std::mutex> lk(metricsMu_);
+        metricsTargetMon_ = barHwnd_
+            ? MonitorFromWindow(barHwnd_, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromRect(&monitorRect_, MONITOR_DEFAULTTONEAREST);
+    }
+
+    if (barHwnd_) {
+        const int barH = std::max(1, static_cast<int>(std::lround(controller_.barHeightPx())));
+        SetWindowPos(barHwnd_, HWND_TOPMOST,
+            monitorRect_.left, monitorRect_.top,
+            static_cast<int>(screenW), barH,
+            SWP_NOACTIVATE);
+        sampleWallpaperLuminance();
+        syncAppBarState();
+        lastBarRenderKey_.clear();
+        lastCapturedPopRect_ = RECT{};
+        renderBar(false);
+        if (controller_.openPopup() != core::TopBarPopupKind::None) {
+            renderPopup(false);
+        }
+        syncWindowVisibilityAndZOrder(true);
+    }
+}
+
 void TopBarOverlay::stop() {
+    GsmtcCoordinator::instance().setNotifyTarget(nullptr);
+    setPopupLiveBackdropEnabled(false);
     if (barHwnd_) {
         KillTimer(barHwnd_, kTimerTopBarPoll);
         KillTimer(barHwnd_, kTimerFullscreenWatch);
@@ -1096,6 +1524,8 @@ void TopBarOverlay::stop() {
     lastPopZAfter_ = nullptr;
     lastPopShown_ = false;
     popupGlintDirty_ = false;
+    popupExcludeFromCaptureOk_ = false;
+    popupLiveBackdropOn_ = false;
     if (popupHwnd_) {
         DestroyWindow(popupHwnd_);
         popupHwnd_ = nullptr;
@@ -1104,39 +1534,68 @@ void TopBarOverlay::stop() {
         DestroyWindow(barHwnd_);
         barHwnd_ = nullptr;
     }
+    if (comInitialized_) {
+        CoUninitialize();
+        comInitialized_ = false;
+    }
 }
 
 bool TopBarOverlay::detectForegroundFullscreenOnMonitor(HWND fg) const {
     const HMONITOR myMon = MonitorFromRect(&monitorRect_, MONITOR_DEFAULTTONEAREST);
+
+    auto isShellOverlayClass = [](const wchar_t* cls) noexcept -> bool {
+        return _wcsicmp(cls, L"Progman") == 0 ||
+            _wcsicmp(cls, L"WorkerW") == 0 ||
+            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(cls, L"MultitaskingViewFrame") == 0 ||
+            _wcsicmp(cls, L"ForegroundStaging") == 0 ||
+            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+            _wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+            _wcsicmp(cls, L"ControlCenterWindow") == 0 ||
+            _wcsicmp(cls, L"TaskSwitcherWnd") == 0 ||
+            std::wcsncmp(cls, L"StageDeck", 9) == 0;
+    };
+
+    wchar_t fgCls[128]{};
+    const bool fgValid = (fg && IsWindow(fg));
+    if (fgValid) {
+        GetClassNameW(fg, fgCls, 128);
+        if (isShellOverlayClass(fgCls)) {
+            return false;
+        }
+    }
 
     // 1. Exclusive D3D game or fullscreen presentation reported by Windows shell.
     if (!testIsolateExternalActions_) {
         QUERY_USER_NOTIFICATION_STATE qns = QUNS_ACCEPTS_NOTIFICATIONS;
         if (SUCCEEDED(SHQueryUserNotificationState(&qns)) &&
             (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE)) {
-            if (!fg) {
+            if (!fgValid) {
                 if (monitorRect_.left == 0 && monitorRect_.top == 0) return true;
-            } else if (IsWindow(fg)) {
+            } else if (IsWindowVisible(fg) && !IsIconic(fg)) {
                 const HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                if (fgMon == myMon) return true;
+                if (fgMon == myMon) {
+                    RECT qr{};
+                    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &qr, sizeof(qr))) ||
+                        GetWindowRect(fg, &qr)) {
+                        const bool coversMon = (qr.left <= monitorRect_.left + 8 && qr.top <= monitorRect_.top + 8 &&
+                            qr.right >= monitorRect_.right - 8 && qr.bottom >= monitorRect_.bottom - 8);
+                        if (coversMon || qns == QUNS_RUNNING_D3D_FULL_SCREEN) return true;
+                    }
+                }
             }
         }
     }
 
-    if (!fg || !IsWindow(fg) || !IsWindowVisible(fg) || IsIconic(fg)) {
+    if (!fgValid || !IsWindowVisible(fg) || IsIconic(fg)) {
         return false;
     }
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return false;
-    }
-
-    wchar_t cls[128]{};
-    GetClassNameW(fg, cls, 128);
-    if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
-        _wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-        std::wcsncmp(cls, L"StageDeck", 9) == 0) {
         return false;
     }
 
@@ -1168,8 +1627,13 @@ bool TopBarOverlay::detectForegroundFullscreenOnMonitor(HWND fg) const {
         if (workSmallerThanMonitor) return true;
         if (!IsZoomed(fg)) return true; // Borderless windowed fullscreen without WS_MAXIMIZE.
         const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-        if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_THICKFRAME) == 0) {
-            return true; // Chrome/Edge/Electron F11 & HTML5 video fullscreen strip caption/thickframe.
+        // On auto-hide taskbar or secondary monitors (workArea == monitorRect), normal maximized
+        // custom-chrome apps (WeChat, QQ, Electron) have WS_MAXIMIZE + WS_SYSMENU + WS_MINIMIZEBOX + WS_THICKFRAME
+        // while dropping WS_CAPTION. Do NOT mistake them for true fullscreen.
+        const bool normalFramelessMaximized =
+            ((style & (WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME)) == (WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME));
+        if ((style & WS_THICKFRAME) == 0 || ((style & WS_CAPTION) != WS_CAPTION && !normalFramelessMaximized)) {
+            return true; // Chrome/Edge/Electron F11 & HTML5 video fullscreen strip thickframe/window chrome.
         }
         return controller_.config().fullscreenImmersive;
     }
@@ -1188,12 +1652,24 @@ void TopBarOverlay::applyForegroundWindowState(HWND fgHwnd, bool hasKnownFullscr
         }
     }
 
+    const HWND prevFg = lastWatchedFgHwnd_;
     lastWatchedFgHwnd_ = fgHwnd;
     if (fgHwnd && IsWindow(fgHwnd) && GetWindowRect(fgHwnd, &lastWatchedFgRect_)) {
         lastWatchedFgZoomed_ = (IsZoomed(fgHwnd) != FALSE);
         lastWatchedFgRectValid_ = true;
     } else {
         lastWatchedFgRectValid_ = false;
+    }
+
+    // Dismiss any open dropdown when user switches focus to another app (Alt-Tab / Win key / taskbar click).
+    const ULONGLONG nowTick = GetTickCount64();
+    if (!testIsolateExternalActions_ &&
+        fgHwnd != prevFg &&
+        controller_.openPopup() != core::TopBarPopupKind::None &&
+        (nowTick - lastBarClickTickMs_) >= 150 &&
+        (nowTick - lastPopupClickTickMs_) >= 150) {
+        controller_.closePopup();
+        renderPopup();
     }
 
     bool isDesktop = false;
@@ -1364,25 +1840,30 @@ void TopBarOverlay::sampleWallpaperLuminance() {
 
 void TopBarOverlay::startMetricsWorker() {
     stopMetricsWorker();
+    const HWND targetBar = barHwnd_;
+    const HMONITOR initMon = barHwnd_
+        ? MonitorFromWindow(barHwnd_, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromRect(&monitorRect_, MONITOR_DEFAULTTONEAREST);
     {
         std::lock_guard<std::mutex> lk(metricsMu_);
         metricsStop_ = false;
         metricsWake_ = false;
         metricsWantProcesses_ = false;
         metricsForceHardware_ = true;
+        metricsTargetMon_ = initMon;
         hasPendingBrightnessWrite_ = false;
+        hasPendingBtWrite_ = false;
+        hasPendingWifiOp_ = false;
+        pendingWifiProfile_.clear();
         pendingSnapshot_ = AsyncMetricsSnapshot{};
     }
-    const HWND targetBar = barHwnd_;
-    const HMONITOR targetMon = barHwnd_
-        ? MonitorFromWindow(barHwnd_, MONITOR_DEFAULTTONEAREST)
-        : MonitorFromRect(&monitorRect_, MONITOR_DEFAULTTONEAREST);
 
-    metricsThread_ = std::thread([this, targetBar, targetMon]() {
+    metricsThread_ = std::thread([this, targetBar]() {
         const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         AudioEndpointCache workerAudio;
         TrayBridge workerTray;
         const bool cachedHasHibernate = queryHibernateSupported();
+        WmiBrightnessSupport wmiBrtState = WmiBrightnessSupport::Unknown;
         uint64_t prevIn = 0;
         uint64_t prevOut = 0;
         ULONGLONG prevTick = 0;
@@ -1415,16 +1896,39 @@ void TopBarOverlay::startMetricsWorker() {
             bool forceHw = false;
             bool doBrightnessWrite = false;
             int brightnessTarget = 70;
+            bool doBtWrite = false;
+            bool btTarget = false;
+            bool doWifiOp = false;
+            bool wifiConnect = false;
+            std::wstring wifiProfile;
+            HMONITOR targetMon = nullptr;
             core::TopBarPopupKind popKind = core::TopBarPopupKind::None;
             std::unordered_set<std::wstring> hiddenIds;
             {
                 std::unique_lock<std::mutex> lk(metricsMu_);
-                metricsCv_.wait(lk, [&]() { return metricsStop_ || metricsWake_ || hasPendingBrightnessWrite_; });
+                metricsCv_.wait(lk, [&]() {
+                    return metricsStop_ || metricsWake_ || hasPendingBrightnessWrite_ ||
+                        hasPendingBtWrite_ || hasPendingWifiOp_;
+                });
                 if (metricsStop_) break;
+                targetMon = metricsTargetMon_;
+                popKind = workerPopupKind_;
                 if (hasPendingBrightnessWrite_) {
                     doBrightnessWrite = true;
                     brightnessTarget = pendingBrightnessTarget_;
                     hasPendingBrightnessWrite_ = false;
+                }
+                if (hasPendingBtWrite_) {
+                    doBtWrite = true;
+                    btTarget = pendingBtTarget_;
+                    hasPendingBtWrite_ = false;
+                }
+                if (hasPendingWifiOp_) {
+                    doWifiOp = true;
+                    wifiConnect = pendingWifiConnect_;
+                    wifiProfile = std::move(pendingWifiProfile_);
+                    pendingWifiProfile_.clear();
+                    hasPendingWifiOp_ = false;
                 }
                 if (metricsWake_) {
                     wantPollCycle = true;
@@ -1433,24 +1937,93 @@ void TopBarOverlay::startMetricsWorker() {
                     forceHw = metricsForceHardware_;
                     metricsWantProcesses_ = false;
                     metricsForceHardware_ = false;
-                    popKind = workerPopupKind_;
                     hiddenIds = workerHiddenTrayIds_;
                 }
             }
 
             if (doBrightnessWrite) {
-                const int nextB = setMonitorBrightness(targetMon, brightnessTarget);
+                const int nextB = setMonitorBrightness(targetMon, brightnessTarget, wmiBrtState);
                 if (nextB >= 0) {
                     brtProbedOnce = true;
                     lastHasBrt = true;
                     lastBrtPct = nextB;
                 }
-                if (!wantPollCycle) continue;
+            }
+
+            if (doBtWrite) {
+                setBluetoothRadioOnWorker(btTarget);
+                core::TopBarMetrics tmpBt{};
+                probeBluetoothSnapshot(tmpBt, popKind == core::TopBarPopupKind::BluetoothMenu);
+                lastHasBt = tmpBt.hasBluetooth;
+                lastBtEnabled = tmpBt.bluetoothEnabled;
+                if (popKind == core::TopBarPopupKind::BluetoothMenu) {
+                    lastBtDevs = std::move(tmpBt.bluetoothDevices);
+                }
+            }
+
+            if (doWifiOp) {
+                executeWifiDisconnectOrConnect(wifiConnect, wifiProfile);
+                core::TopBarMetrics tmpW{};
+                probeWifiSnapshot(tmpW, true);
+                lastHasWifi = tmpW.hasWifi;
+                lastWifiConnected = tmpW.wifiConnected;
+                lastWifiSsid = std::move(tmpW.wifiSsid);
+                lastWifiSig = tmpW.wifiSignalPercent;
+                lastWifiNets = std::move(tmpW.wifiNetworks);
+            }
+
+            if (!wantPollCycle) {
+                // Publish immediately after hardware write so UI reflects the verified state without waiting 950ms.
+                if (doBrightnessWrite || doBtWrite || doWifiOp) {
+                    AsyncMetricsSnapshot quick{};
+                    quick.valid = true;
+                    quick.mediaPlaying = g_mediaPlayingState.load(std::memory_order_acquire);
+                    quick.hasHibernate = cachedHasHibernate;
+                    quick.hasWifi = lastHasWifi;
+                    quick.wifiConnected = lastWifiConnected;
+                    quick.wifiSsid = lastWifiSsid;
+                    quick.wifiSignalPercent = lastWifiSig;
+                    quick.wifiNetworks = lastWifiNets;
+                    quick.hasBluetooth = lastHasBt;
+                    quick.bluetoothEnabled = lastBtEnabled;
+                    quick.bluetoothDevices = lastBtDevs;
+                    quick.hasBrightness = lastHasBrt;
+                    quick.brightnessPercent = lastBrtPct;
+                    if (lastHasNetSpeed) {
+                        quick.hasNetSpeed = true;
+                        quick.netUpBytesPerSec = lastNetUp;
+                        quick.netDownBytesPerSec = lastNetDown;
+                    }
+                    bool notify = false;
+                    {
+                        std::lock_guard<std::mutex> lk(metricsMu_);
+                        if (!metricsStop_) {
+                            if (pendingSnapshot_.valid && pendingSnapshot_.hasTrayApps) {
+                                quick.hasTrayApps = true;
+                                quick.trayApps = std::move(pendingSnapshot_.trayApps);
+                            }
+                            if (pendingSnapshot_.valid && pendingSnapshot_.hasAudio) {
+                                quick.hasAudio = true;
+                                quick.volumePercent = pendingSnapshot_.volumePercent;
+                                quick.volumeMuted = pendingSnapshot_.volumeMuted;
+                                quick.audioOutputDevices = std::move(pendingSnapshot_.audioOutputDevices);
+                                quick.audioInputDevices = std::move(pendingSnapshot_.audioInputDevices);
+                            }
+                            pendingSnapshot_ = std::move(quick);
+                            notify = true;
+                        }
+                    }
+                    if (notify && targetBar && IsWindow(targetBar)) {
+                        PostMessageW(targetBar, kMsgAsyncMetricsReady, 0, 0);
+                    }
+                }
+                continue;
             }
 
             AsyncMetricsSnapshot snap{};
             snap.valid = true;
-            snap.mediaPlaying = queryGsmtcPlaybackStateSync();
+            GsmtcCoordinator::instance().requestRefreshIfDue(false);
+            snap.mediaPlaying = g_mediaPlayingState.load(std::memory_order_acquire);
             snap.hasHibernate = cachedHasHibernate;
 
             // Audio volume & endpoints on worker COM MTA cache (refresh if default device switched)
@@ -1538,12 +2111,12 @@ void TopBarOverlay::startMetricsWorker() {
             snap.bluetoothEnabled = lastBtEnabled;
             snap.bluetoothDevices = lastBtDevs;
 
-            // DDC/CI monitor brightness: probe once on startup or when DisplayMenu/ControlCenter is open
+            // DDC/CI + laptop WMI brightness: probe once on startup or when DisplayMenu/ControlCenter is open
             // (never poll slow DDC/CI I2C repeatedly when idle)
-            if (forceHw || !brtProbedOnce ||
+            if (!doBrightnessWrite && (forceHw || !brtProbedOnce ||
                 popKind == core::TopBarPopupKind::DisplayMenu ||
-                popKind == core::TopBarPopupKind::ControlCenter) {
-                probeMonitorBrightness(targetMon, lastHasBrt, lastBrtPct);
+                popKind == core::TopBarPopupKind::ControlCenter)) {
+                probeMonitorBrightness(targetMon, lastHasBrt, lastBrtPct, wmiBrtState);
                 brtProbedOnce = true;
             }
             snap.hasBrightness = lastHasBrt;
@@ -1660,20 +2233,34 @@ void TopBarOverlay::applyAsyncMetricsIfReady() {
     if (testIsolateExternalActions_) return;
     AsyncMetricsSnapshot snap{};
     bool skipBrtOverwrite = false;
+    bool skipBtOverwrite = false;
     {
         std::lock_guard<std::mutex> lk(metricsMu_);
-        if (!pendingSnapshot_.valid) return;
+        if (!pendingSnapshot_.valid) {
+            // GSMTC coordinator posts kMsgAsyncMetricsReady directly when playback state flips.
+            const bool livePlaying = g_mediaPlayingState.load(std::memory_order_acquire);
+            if (controller_.metrics().mediaPlaying != livePlaying) {
+                auto mOnly = controller_.metrics();
+                mOnly.mediaPlaying = livePlaying;
+                controller_.setMetrics(mOnly);
+            }
+            return;
+        }
         snap = std::move(pendingSnapshot_);
         pendingSnapshot_ = AsyncMetricsSnapshot{};
         skipBrtOverwrite = hasPendingBrightnessWrite_;
+        skipBtOverwrite = hasPendingBtWrite_;
     }
 
+    const ULONGLONG nowTick = GetTickCount64();
     core::TopBarMetrics m = controller_.metrics();
-    m.mediaPlaying = snap.mediaPlaying;
+    m.mediaPlaying = g_mediaPlayingState.load(std::memory_order_acquire);
     m.hasHibernate = snap.hasHibernate;
     if (snap.hasAudio) {
-        m.volumePercent = snap.volumePercent;
-        m.volumeMuted = snap.volumeMuted;
+        if (!draggingVolumeSlider_ && nowTick >= volumeWriteHoldUntilMs_) {
+            m.volumePercent = snap.volumePercent;
+            m.volumeMuted = snap.volumeMuted;
+        }
         if (!snap.audioOutputDevices.empty()) m.audioOutputDevices = std::move(snap.audioOutputDevices);
         if (!snap.audioInputDevices.empty()) m.audioInputDevices = std::move(snap.audioInputDevices);
     }
@@ -1685,12 +2272,14 @@ void TopBarOverlay::applyAsyncMetricsIfReady() {
         m.wifiNetworks = std::move(snap.wifiNetworks);
     }
     m.hasBluetooth = snap.hasBluetooth;
-    m.bluetoothEnabled = snap.bluetoothEnabled;
+    if (!skipBtOverwrite && nowTick >= btWriteHoldUntilMs_) {
+        m.bluetoothEnabled = snap.bluetoothEnabled;
+    }
     if (!snap.bluetoothDevices.empty() || controller_.openPopup() == core::TopBarPopupKind::BluetoothMenu) {
         m.bluetoothDevices = std::move(snap.bluetoothDevices);
     }
     m.hasBrightness = snap.hasBrightness;
-    if (!skipBrtOverwrite && !draggingDisplaySlider_) {
+    if (!skipBrtOverwrite && !draggingDisplaySlider_ && nowTick >= brightnessWriteHoldUntilMs_) {
         m.brightnessPercent = snap.brightnessPercent;
     }
     if (snap.hasNetSpeed) {
@@ -1985,10 +2574,29 @@ void TopBarOverlay::onPopupAnimTick(double nowMs) {
     popupPacer_.setAnimating(a1 || a2 || popupGlintDirty_);
 }
 
+void TopBarOverlay::setPopupLiveBackdropEnabled(bool enable, int popX, int popY, int cw, int ch) {
+    if (!popupHwnd_) {
+        popupLiveBackdropOn_ = false;
+        return;
+    }
+    const bool want = enable && !allowCapture_ && !testIsolateExternalActions_ &&
+        popupExcludeFromCaptureOk_ && renderer_.isAcrylicActive(popupHwnd_) && cw > 0 && ch > 0;
+    if (!want) {
+        if (popupLiveBackdropOn_) {
+            renderer_.setPopupLiveBackdrop(popupHwnd_, false, nullptr, 0, 0, 0, 0, 0);
+            popupLiveBackdropOn_ = false;
+        }
+        return;
+    }
+    renderer_.setPopupLiveBackdrop(popupHwnd_, true, popupHwnd_, kMsgPopupBackdropFrame, popX, popY, cw, ch);
+    popupLiveBackdropOn_ = true;
+}
+
 bool TopBarOverlay::renderPopup(bool forceSettled) {
     if (!popupHwnd_) return false;
     const auto curKind = controller_.openPopup();
     if (curKind == core::TopBarPopupKind::None) {
+        setPopupLiveBackdropEnabled(false);
         draggingVolumeSlider_ = false;
         draggingDisplaySlider_ = false;
         wasOutsideBtnDown_ = false;
@@ -2017,6 +2625,10 @@ bool TopBarOverlay::renderPopup(bool forceSettled) {
     if (barHwnd_ && !outsideWatchActive_ && !testIsolateExternalActions_) {
         outsideWatchActive_ = true;
         wasOutsideBtnDown_ = false;
+        // Flush latched key bits so clicks/Escape from before opening don't immediately self-dismiss.
+        (void)GetAsyncKeyState(VK_ESCAPE);
+        (void)GetAsyncKeyState(VK_LBUTTON);
+        (void)GetAsyncKeyState(VK_RBUTTON);
         SetTimer(barHwnd_, kTimerPopupOutsideWatch, kPopupOutsideWatchIntervalMs, nullptr);
     }
 
@@ -2072,6 +2684,7 @@ bool TopBarOverlay::renderPopup(bool forceSettled) {
         lastPopWindowRect_ = desiredPopRect;
         if (glassOn) {
             renderer_.capturePopupBackdrop(popupHwnd_, popX, popY, cw, ch, testIsolateExternalActions_);
+            setPopupLiveBackdropEnabled(true, popX, popY, cw, ch);
         }
         lastCapturedPopRect_ = desiredPopRect;
     }
@@ -2265,6 +2878,7 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
     if (action == core::TopBarActionId::VolumeToggleMute) {
         m.volumeMuted = !m.volumeMuted;
         controller_.setMetrics(m);
+        volumeWriteHoldUntilMs_ = GetTickCount64() + 1200;
         if (testIsolateExternalActions_ || !audioCache_) return;
         audioCache_->writeState(-1, false, true, m.volumeMuted);
         return;
@@ -2272,6 +2886,7 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
     if (action == core::TopBarActionId::VolumeDown10) {
         m.volumePercent = std::clamp(m.volumePercent - 10, 0, 100);
         controller_.setMetrics(m);
+        volumeWriteHoldUntilMs_ = GetTickCount64() + 1200;
         if (testIsolateExternalActions_ || !audioCache_) return;
         audioCache_->writeState(m.volumePercent, false, false, false);
         return;
@@ -2279,6 +2894,7 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
     if (action == core::TopBarActionId::VolumeUp10) {
         m.volumePercent = std::clamp(m.volumePercent + 10, 0, 100);
         controller_.setMetrics(m);
+        volumeWriteHoldUntilMs_ = GetTickCount64() + 1200;
         if (testIsolateExternalActions_ || !audioCache_) return;
         audioCache_->writeState(m.volumePercent, false, false, false);
         return;
@@ -2287,28 +2903,29 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
         m.volumePercent = std::clamp(param, 0, 100);
         m.volumeMuted = false;
         controller_.setMetrics(m);
+        volumeWriteHoldUntilMs_ = GetTickCount64() + 1200;
         if (testIsolateExternalActions_ || !audioCache_) return;
         audioCache_->writeState(m.volumePercent, false, true, false);
         return;
     }
-    if (action == core::TopBarActionId::BrightnessSetLevel) {
-        m.brightnessPercent = std::clamp(param, 0, 100);
+    if (action == core::TopBarActionId::BrightnessSetLevel ||
+        action == core::TopBarActionId::BrightnessDown10 ||
+        action == core::TopBarActionId::BrightnessUp10) {
+        const int targetBrt = (action == core::TopBarActionId::BrightnessSetLevel)
+            ? std::clamp(param, 0, 100)
+            : std::clamp(m.brightnessPercent + ((action == core::TopBarActionId::BrightnessUp10) ? 10 : -10), 0, 100);
+        m.brightnessPercent = targetBrt;
         controller_.setMetrics(m);
+        brightnessWriteHoldUntilMs_ = GetTickCount64() + 1800;
         if (testIsolateExternalActions_ || !m.hasBrightness) return;
         {
             std::lock_guard<std::mutex> lk(metricsMu_);
             if (!metricsStop_ && metricsThread_.joinable()) {
-                pendingBrightnessTarget_ = m.brightnessPercent;
+                pendingBrightnessTarget_ = targetBrt;
                 hasPendingBrightnessWrite_ = true;
                 metricsCv_.notify_one();
                 return;
             }
-        }
-        const HMONITOR mon = barHwnd_ ? MonitorFromWindow(barHwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
-        const int nextB = setMonitorBrightness(mon, m.brightnessPercent);
-        if (nextB >= 0) {
-            m.brightnessPercent = nextB;
-            controller_.setMetrics(m);
         }
         return;
     }
@@ -2427,24 +3044,20 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
     case core::TopBarActionId::SignOutUser:
         ExitWindowsEx(EWX_LOGOFF, 0);
         break;
-    case core::TopBarActionId::BrightnessDown10:
-    case core::TopBarActionId::BrightnessUp10: {
-        const int delta = (action == core::TopBarActionId::BrightnessUp10) ? 10 : -10;
-        const HMONITOR mon = barHwnd_ ? MonitorFromWindow(barHwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
-        const int nextB = adjustMonitorBrightness(mon, delta);
-        if (nextB >= 0) {
-            auto m2 = controller_.metrics();
-            m2.brightnessPercent = nextB;
-            controller_.setMetrics(m2);
-        }
-        break;
-    }
     case core::TopBarActionId::BluetoothToggle: {
         auto m2 = controller_.metrics();
         const bool nextOn = !m2.bluetoothEnabled;
         m2.bluetoothEnabled = nextOn;
         controller_.setMetrics(m2);
-        toggleBluetoothRadioAsync(nextOn);
+        btWriteHoldUntilMs_ = GetTickCount64() + 2500;
+        {
+            std::lock_guard<std::mutex> lk(metricsMu_);
+            if (!metricsStop_ && metricsThread_.joinable()) {
+                pendingBtTarget_ = nextOn;
+                hasPendingBtWrite_ = true;
+                metricsCv_.notify_one();
+            }
+        }
         break;
     }
     case core::TopBarActionId::BluetoothOpenSettings:
@@ -2452,14 +3065,32 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
         ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
         break;
     case core::TopBarActionId::WifiDisconnect:
-        executeWifiDisconnectOrConnect(false, L"");
-        sampleSystemMetrics(false);
+        {
+            std::lock_guard<std::mutex> lk(metricsMu_);
+            if (!metricsStop_ && metricsThread_.joinable()) {
+                pendingWifiConnect_ = false;
+                pendingWifiProfile_.clear();
+                hasPendingWifiOp_ = true;
+                metricsCv_.notify_one();
+            }
+        }
         break;
     case core::TopBarActionId::WifiConnectIndex: {
         const auto m2 = controller_.metrics();
         if (param >= 0 && static_cast<size_t>(param) < m2.wifiNetworks.size()) {
-            executeWifiDisconnectOrConnect(true, m2.wifiNetworks[static_cast<size_t>(param)].ssid);
-            sampleSystemMetrics(false);
+            const auto& net = m2.wifiNetworks[static_cast<size_t>(param)];
+            if (net.profileName.empty()) {
+                // Unsaved Wi-Fi requires credentials UI in Windows Settings.
+                ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+            } else {
+                std::lock_guard<std::mutex> lk(metricsMu_);
+                if (!metricsStop_ && metricsThread_.joinable()) {
+                    pendingWifiConnect_ = true;
+                    pendingWifiProfile_ = net.profileName;
+                    hasPendingWifiOp_ = true;
+                    metricsCv_.notify_one();
+                }
+            }
         }
         break;
     }
@@ -2502,6 +3133,8 @@ void TopBarOverlay::executeAction(core::TopBarActionId action, int param) {
                 audioCache_->enumerateEndpoints(eCapture, m2.audioInputDevices);
                 audioCache_->readState(m2.volumePercent, m2.volumeMuted);
                 controller_.setMetrics(m2);
+                volumeWriteHoldUntilMs_ = GetTickCount64() + 1200;
+                requestMetricsPoll(false, true);
             }
         }
         break;
@@ -2629,12 +3262,24 @@ LRESULT TopBarOverlay::handleBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         TrackMouseEvent(&tme);
         return 0;
     }
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE: {
         lastBarMoveX_ = -9999.0f;
         lastBarMoveY_ = -9999.0f;
-        controller_.onCursorMove(-9999.0f, controller_.barHeightPx() + 24.0f, false);
+        // Because WM_NCHITTEST returns HTTRANSPARENT over the blank center of the bar,
+        // moving across the bar triggers WM_MOUSELEAVE. Use the true cursor position so
+        // AutoHide stays revealed while sweeping horizontally across the top bar.
+        POINT cur{};
+        if (GetCursorPos(&cur)) {
+            controller_.onCursorMove(
+                static_cast<float>(cur.x - monitorRect_.left),
+                static_cast<float>(cur.y - monitorRect_.top),
+                false);
+        } else {
+            controller_.onCursorMove(-9999.0f, controller_.barHeightPx() + 24.0f, false);
+        }
         renderBar();
         return 0;
+    }
     case WM_LBUTTONDOWN: {
         lastBarClickTickMs_ = GetTickCount64();
         const float lx = static_cast<float>(GET_X_LPARAM(lp));
@@ -2662,6 +3307,7 @@ LRESULT TopBarOverlay::handleBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     case WM_RBUTTONDOWN: {
+        lastBarClickTickMs_ = GetTickCount64();
         const float lx = static_cast<float>(GET_X_LPARAM(lp));
         const float ly = static_cast<float>(GET_Y_LPARAM(lp));
         const auto res = controller_.onRightMouseClick(lx, ly);
@@ -2688,12 +3334,41 @@ LRESULT TopBarOverlay::handleBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         syncWindowVisibilityAndZOrder();
         return 0;
-    case WM_SETTINGCHANGE:
+    case WM_SETTINGCHANGE: {
+        const bool isWallpaper = (wp == SPI_SETDESKWALLPAPER);
+        const bool isTheme = (lp != 0 && _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0);
+        if (isWallpaper || isTheme) {
+            sampleWallpaperLuminance();
+            renderBar(false);
+            if (controller_.openPopup() != core::TopBarPopupKind::None) {
+                renderPopup(false);
+            }
+        }
+        return 0;
+    }
     case WM_DWMCOLORIZATIONCOLORCHANGED:
         sampleWallpaperLuminance();
-        syncAppBarState();
         renderBar(false);
         return 0;
+    case WM_DPICHANGED: {
+        const UINT newDpiY = HIWORD(wp);
+        if (newDpiY >= 48) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{ sizeof(mi) };
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+                updateMonitorMetrics(mi.rcMonitor, static_cast<float>(newDpiY) / 96.0f);
+            }
+        }
+        return 0;
+    }
+    case WM_DISPLAYCHANGE: {
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            updateMonitorMetrics(mi.rcMonitor, dpiScale_);
+        }
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         POINT pt{ GET_X_LPARAM(lp) - monitorRect_.left, GET_Y_LPARAM(lp) - monitorRect_.top };
         const int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
@@ -2772,9 +3447,20 @@ LRESULT TopBarOverlay::handleBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 return 0;
             }
             if (!draggingVolumeSlider_ && !draggingDisplaySlider_ &&
-                (GetTickCount64() - lastBarClickTickMs_) >= 65) {
-                const bool btnDown = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
-                const bool freshClick = btnDown && !wasOutsideBtnDown_;
+                (GetTickCount64() - lastBarClickTickMs_) >= 75 &&
+                (GetTickCount64() - lastPopupClickTickMs_) >= 75) {
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8001) != 0) {
+                    controller_.closePopup();
+                    renderBar(false);
+                    renderPopup();
+                    syncWindowVisibilityAndZOrder();
+                    return 0;
+                }
+                const SHORT lState = GetAsyncKeyState(VK_LBUTTON);
+                const SHORT rState = GetAsyncKeyState(VK_RBUTTON);
+                const bool btnDown = ((lState | rState) & 0x8000) != 0;
+                const bool fastClick = ((lState | rState) & 0x0001) != 0;
+                const bool freshClick = (btnDown && !wasOutsideBtnDown_) || (!btnDown && !wasOutsideBtnDown_ && fastClick);
                 wasOutsideBtnDown_ = btnDown;
                 if (freshClick) {
                     POINT cur{};
@@ -2782,10 +3468,12 @@ LRESULT TopBarOverlay::handleBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                         const float lx = static_cast<float>(cur.x - monitorRect_.left);
                         const float ly = static_cast<float>(cur.y - monitorRect_.top);
                         const auto& b = controller_.popupLayout().bounds;
-                        const bool inBar = lx >= 0.0f && lx < controller_.screenWidthPx() &&
-                                           ly >= 0.0f && ly < controller_.barHeightPx();
+                        const bool inBarItem = (lx >= 0.0f && lx < controller_.screenWidthPx() &&
+                                                ly >= 0.0f && ly < controller_.barHeightPx()) &&
+                            (controller_.hitTestBar(lx, ly) != core::TopBarHitId::None ||
+                             controller_.hitTestTrayIndex(lx, ly) >= -1);
                         const bool inPop = lx >= b.left && lx < b.right && ly >= b.top && ly < b.bottom;
-                        if (!inBar && !inPop) {
+                        if (!inBarItem && !inPop) {
                             controller_.closePopup();
                             renderBar(false);
                             renderPopup();
@@ -2841,6 +3529,11 @@ LRESULT TopBarOverlay::handlePopupMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return 0;
     case kMsgPopupDelayTick:
         popupPacer_.acknowledgeDelayTick();
+        return 0;
+    case kMsgPopupBackdropFrame:
+        if (controller_.openPopup() != core::TopBarPopupKind::None && IsWindowVisible(hwnd)) {
+            renderer_.refreshPopupLiveBackdrop(hwnd, true);
+        }
         return 0;
     case WM_MOUSEMOVE: {
         const auto& b = controller_.popupLayout().bounds;
@@ -2910,6 +3603,7 @@ LRESULT TopBarOverlay::handlePopupMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         draggingDisplaySlider_ = false;
         return 0;
     case WM_LBUTTONDOWN: {
+        lastPopupClickTickMs_ = GetTickCount64();
         const auto& b = controller_.popupLayout().bounds;
         const float lx = (b.left - static_cast<float>(pad)) + static_cast<float>(GET_X_LPARAM(lp));
         const float ly = (b.top - static_cast<float>(pad)) + static_cast<float>(GET_Y_LPARAM(lp));
@@ -2944,6 +3638,7 @@ LRESULT TopBarOverlay::handlePopupMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return 0;
     }
     case WM_RBUTTONDOWN: {
+        lastPopupClickTickMs_ = GetTickCount64();
         const auto& b = controller_.popupLayout().bounds;
         const float lx = (b.left - static_cast<float>(pad)) + static_cast<float>(GET_X_LPARAM(lp));
         const float ly = (b.top - static_cast<float>(pad)) + static_cast<float>(GET_Y_LPARAM(lp));

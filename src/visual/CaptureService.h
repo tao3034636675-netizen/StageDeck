@@ -37,7 +37,7 @@ public:
 
     void setSources(std::span<const CaptureSource> sources);
     bool update();
-    bool update(std::vector<HWND>* updatedHwnds);
+    bool update(std::vector<HWND>* updatedHwnds, bool* outSourcesChanged = nullptr);
     bool captureSnapshotNow(HWND hwnd, DWORD pid, DWORD timeoutMs = 80);
     PreviewImage frame(HWND hwnd) const;
     PreviewImage icon(HWND hwnd) const;

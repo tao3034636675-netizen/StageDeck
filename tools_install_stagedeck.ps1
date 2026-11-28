@@ -10,20 +10,40 @@ $suLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\S
 $cfgDir = Join-Path $env:LOCALAPPDATA 'StageDeck'
 $cfgPath = Join-Path $cfgDir 'settings.json'
 
-if ($Uninstall) {
-    $instExe = Join-Path $inst 'StageDeck.exe'
-    if (Test-Path $instExe) {
-        $rescueProc = Start-Process -FilePath $instExe -ArgumentList '--rescue' -Wait -PassThru
-        if ($rescueProc.ExitCode -eq 21) {
-            Write-Host '救援未能恢复全部窗口，已中止卸载以避免窗口永久隐藏。请先排查并恢复窗口后再卸载。'
-            exit 21
-        }
-        Start-Sleep -Milliseconds 300
+function Stop-StageDeckSafely([string]$ExePath) {
+    $running = @(Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) { return }
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        throw 'StageDeck 正在运行，但找不到救援程序，已中止操作。请先退出 StageDeck 并确认窗口恢复后再重试。'
     }
+    $rescueProc = Start-Process -FilePath $ExePath -ArgumentList '--rescue' -PassThru -WindowStyle Hidden
+    if (-not $rescueProc.WaitForExit(30000)) {
+        # Leave the main process, watchdog and rescue process alive so recovery can continue.
+        throw 'StageDeck 救援等待超时，已中止操作并保留运行中的进程。请确认窗口恢复后再重试。'
+    }
+    if ($rescueProc.ExitCode -notin @(0, 20)) {
+        throw "StageDeck 救援未成功（退出码 $($rescueProc.ExitCode)），已中止操作。请先恢复窗口后再重试。"
+    }
+    Start-Sleep -Milliseconds 300
     Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue | ForEach-Object {
         try { $_.CloseMainWindow() | Out-Null } catch {}
     }
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
+    # After --rescue has already restored all hidden windows, force-stop remaining background processes
+    # (StageDeckWatchdog has no window and StageDeck's main window is hidden, so CloseMainWindow alone won't exit them).
+    Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+if ($Uninstall) {
+    $instExe = Join-Path $inst 'StageDeck.exe'
+    Stop-StageDeckSafely $instExe
+    Set-Location $env:TEMP
     Remove-Item $suLnk -Force -ErrorAction SilentlyContinue
     Remove-Item $sm -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $cfgPath) {
@@ -33,14 +53,29 @@ if ($Uninstall) {
             [System.IO.File]::WriteAllText($cfgPath, ($obj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
         } catch {}
     }
-    if (Test-Path $inst) { Remove-Item $inst -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $inst) {
+        $selfInsideInst = $PSCommandPath.StartsWith($inst, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($selfInsideInst) {
+            Start-Process cmd.exe -ArgumentList "/c timeout /t 2 /nobreak >nul & rmdir /s /q `"$inst`"" -WindowStyle Hidden
+            Write-Host 'StageDeck 已完成救援并卸载（后台清理安装目录中，含开机自启快捷方式）。'
+            exit 0
+        }
+        Remove-Item $inst -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $inst) {
+        Write-Host "警告：部分文件被占用，未能完全删除 $inst ，请关闭相关占用后手动删除。"
+        exit 1
+    }
     Write-Host 'StageDeck 已卸载干净（含开机自启快捷方式）。'
     exit 0
 }
 
 $bin = Join-Path $root 'build\src'
 if (-not (Test-Path (Join-Path $bin 'StageDeck.exe'))) {
-    Write-Host "找不到编译产物 $bin\StageDeck.exe ，请先完成编译。"
+    $bin = Join-Path $root '成品'
+}
+if (-not (Test-Path (Join-Path $bin 'StageDeck.exe'))) {
+    Write-Host "找不到编译产物 StageDeck.exe ，请先完成编译。"
     exit 1
 }
 
@@ -50,6 +85,7 @@ if (-not $enableAuto -and [Environment]::UserInteractive -and $args -notcontains
     $enableAuto = ($ans -ne 'n' -and $ans -ne 'N')
 }
 
+Stop-StageDeckSafely (Join-Path $inst 'StageDeck.exe')
 New-Item -ItemType Directory -Force $inst, $sm | Out-Null
 Copy-Item (Join-Path $bin 'StageDeck.exe') (Join-Path $inst 'StageDeck.exe') -Force
 Copy-Item (Join-Path $bin 'StageDeckWatchdog.exe') (Join-Path $inst 'StageDeckWatchdog.exe') -Force
@@ -98,5 +134,12 @@ if ($enableAuto) {
     Write-Host '已安装并开启 Windows 开机自动启动（Startup 快捷方式 + settings.json 已同步）。'
 } else {
     Remove-Item $suLnk -Force -ErrorAction SilentlyContinue
+    if (Test-Path $cfgPath) {
+        try {
+            $obj = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $obj | Add-Member -NotePropertyName autoStart -NotePropertyValue $false -Force
+            [System.IO.File]::WriteAllText($cfgPath, ($obj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+        } catch {}
+    }
     Write-Host '已安装至用户目录（未开启开机自启）。'
 }

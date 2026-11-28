@@ -84,6 +84,13 @@ public:
     explicit JsonParser(const std::string& src) : s_(src) {}
 
     bool parseRoot(JsonValue& out, std::string& err) {
+        // Tolerate UTF-8 BOM (e.g. files edited by Notepad / PowerShell 5.1 Set-Content).
+        if (pos_ == 0 && s_.size() >= 3 &&
+            static_cast<unsigned char>(s_[0]) == 0xEFu &&
+            static_cast<unsigned char>(s_[1]) == 0xBBu &&
+            static_cast<unsigned char>(s_[2]) == 0xBFu) {
+            pos_ = 3;
+        }
         skipWs();
         if (!parseValue(out, err, 0)) return false;
         skipWs();

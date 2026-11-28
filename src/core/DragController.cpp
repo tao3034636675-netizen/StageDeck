@@ -32,6 +32,12 @@ bool DragController::inStripZoneStay(float xPx) const noexcept {
     return xPx <= (config_.layout.stripZoneWidthDip + config_.layout.stripHysteresisDip) * config_.dpiScale;
 }
 
+bool DragController::inStripZoneY(float yPx) const noexcept {
+    if (!std::isfinite(yPx)) return false;
+    if (config_.screenHeightPx <= 0) return true;
+    return yPx >= -16.0f && yPx <= static_cast<float>(config_.screenHeightPx) + 16.0f;
+}
+
 int DragController::computeGapInsertIndex(
     float cursorYLocalPx, float top0Px, float pitchPx, int groupCount, int scrollIndex) noexcept {
     if (groupCount <= 0 || pitchPx <= 1.0f) return 0;
@@ -68,7 +74,7 @@ void DragController::updateDragMove(
     cursorY_ = cursorY;
 
     if (!inStripZone_) {
-        if (inStripZoneEnter(cursorX)) {
+        if (inStripZoneEnter(cursorX) && inStripZoneY(cursorY)) {
             inStripZone_ = true;
             everEnteredStripZone_ = true;
             phase_ = DragPhase::DraggingInZone;
@@ -78,7 +84,7 @@ void DragController::updateDragMove(
             shrinkAnim_.animateTo(1.0f, nowMs, sp, config_.motion.speedMultiplier, -1.0f, shrinkAnim_.isActive());
         }
     } else {
-        if (!inStripZoneStay(cursorX)) {
+        if (!inStripZoneStay(cursorX) || !inStripZoneY(cursorY)) {
             inStripZone_ = false;
             phase_ = DragPhase::DraggingOutside;
             const motion::MotionSpec sp = config_.reducedMotion

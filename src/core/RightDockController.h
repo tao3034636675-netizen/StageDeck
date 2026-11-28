@@ -204,6 +204,7 @@ public:
     // Folder sheet pointer interaction
     void onFolderHoverLocal(float lx, float ly, double nowMs);
     void clearFolderHover(double nowMs);
+    int hitTestFolderTileLocal(float lx, float ly) const noexcept;
     RightFolderClickResult onFolderClickLocal(float lx, float ly, bool doubleClick, double nowMs);
     bool onFolderWheel(float deltaNotches, double nowMs);
     void triggerCopyToast(std::wstring text, double nowMs);
@@ -225,7 +226,6 @@ private:
 
     RightPillClickResult hitTestPillLocal(float lx, float ly) const noexcept;
     DrawerButtonHit hitTestFolderButtonLocal(float lx, float ly) const noexcept;
-    int hitTestFolderTileLocal(float lx, float ly) const noexcept;
 
     RightDockConfig cfg_{};
     RectF monitorRect_{ 0.0f, 0.0f, 1920.0f, 1080.0f };
@@ -236,6 +236,7 @@ private:
     std::vector<RightPinnedShortcut> shortcuts_;
     bool wechatRunning_ = false;
     bool wechatLiveReady_ = false;
+    bool wechatWasExpandedBeforeFullscreen_ = false;
     bool fullscreenHidden_ = false;
     bool dragDropHovered_ = false;
 

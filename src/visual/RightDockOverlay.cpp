@@ -28,6 +28,7 @@ constexpr wchar_t kRightPreviewClassName[] = L"StageDeckRightDockPreview";
 constexpr UINT kMsgAnimTick = WM_APP + 81;
 constexpr UINT kMsgDelayTick = WM_APP + 82;
 constexpr UINT kMsgFolderReady = WM_APP + 83;
+constexpr UINT kMsgFolderBackdropFrame = WM_APP + 84;
 constexpr UINT_PTR kTimerWeChatPoll = 11;
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -92,9 +93,16 @@ std::wstring findWeChatExeOnDiskUncached() {
     return {};
 }
 
-const std::wstring& findWeChatExeOnDisk() {
-    static const std::wstring cached = findWeChatExeOnDiskUncached();
-    return cached;
+std::wstring findWeChatExeOnDisk() {
+    return findWeChatExeOnDiskUncached();
+}
+
+bool isHwndWeChatProcess(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0) return false;
+    return isWeChatExecutablePath(lowerFileLeaf(queryProcessImagePath(pid)));
 }
 
 } // namespace
@@ -208,9 +216,13 @@ bool RightDockOverlay::start(
     configureDcompWindow(folderHwnd_, folderGlass_);
     configureDcompWindow(wechatZoomHwnd_, zoomGlass_);
 
+    folderExcludeFromCaptureOk_ = false;
+    folderLiveBackdropOn_ = false;
     if (!allowCapture_) {
         for (HWND hw : { pillHwnd_, folderHwnd_, wechatZoomHwnd_, previewHwnd_ }) {
-            if (hw) SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+            if (!hw) continue;
+            const BOOL ok = SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+            if (hw == folderHwnd_) folderExcludeFromCaptureOk_ = (ok != FALSE);
         }
     }
 
@@ -228,6 +240,7 @@ bool RightDockOverlay::start(
 }
 
 void RightDockOverlay::stop() {
+    syncFolderLiveBackdrop(false);
     restoreHiddenWeChatOnExit();
     if (pillHwnd_) KillTimer(pillHwnd_, kTimerWeChatPoll);
     pacer_.stop();
@@ -252,6 +265,8 @@ void RightDockOverlay::stop() {
     }
     folderGlass_.shutdown();
     zoomGlass_.shutdown();
+    folderExcludeFromCaptureOk_ = false;
+    folderLiveBackdropOn_ = false;
     wechatTargetHwnd_ = nullptr;
     wechatHiddenByUs_ = nullptr;
     wechatHiddenForFullscreen_ = nullptr;
@@ -267,6 +282,9 @@ void RightDockOverlay::stop() {
     lastFolderShown_ = false;
     lastZoomShown_ = false;
     lastPreviewShown_ = false;
+    pillWinX_ = pillWinY_ = pillWinW_ = pillWinH_ = 0;
+    folderWinX_ = folderWinY_ = folderWinW_ = folderWinH_ = 0;
+    zoomWinX_ = zoomWinY_ = zoomWinW_ = zoomWinH_ = 0;
     lastTipLabel_.clear();
 }
 
@@ -319,6 +337,10 @@ void RightDockOverlay::onDisplayMetricsChanged(const RECT& monitorRect, const RE
 
 void RightDockOverlay::setConfig(const core::RightDockConfig& cfg) {
     const bool dirChanged = (cfg.folderTitle != controller_.config().folderTitle);
+    if (!cfg.enabled) {
+        syncFolderLiveBackdrop(false);
+        restoreHiddenWeChatOnExit();
+    }
     controller_.setConfig(
         cfg,
         RectF{
@@ -379,6 +401,7 @@ void RightDockOverlay::setDragDropHover(bool hovering) {
 void RightDockOverlay::setFullscreenHidden(bool hidden) {
     const bool prev = controller_.isFullscreenHidden();
     const double nowMs = currentClockMs();
+    if (hidden) syncFolderLiveBackdrop(false);
     controller_.setFullscreenHidden(hidden, nowMs);
     if (prev == hidden && !hidden) return;
     syncPacer(nowMs);
@@ -465,11 +488,26 @@ void RightDockOverlay::startWatcherThread() {
 
         bool initialSent = false;
         for (;;) {
+            if (hDir == INVALID_HANDLE_VALUE && !dirCopy.empty()) {
+                hDir = FindFirstChangeNotificationW(dirCopy.c_str(), FALSE,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+            }
             std::vector<HANDLE> waits{ stopWatchEvent_, refreshWatchEvent_ };
             if (hDir != INVALID_HANDLE_VALUE) waits.push_back(hDir);
 
-            const DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(waits.size()), waits.data(), FALSE, INFINITE);
+            // If target folder doesn't exist yet, wake periodically (5s) to attach a watcher once created.
+            const DWORD waitMs = (hDir == INVALID_HANDLE_VALUE && !dirCopy.empty()) ? 5000u : INFINITE;
+            const DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(waits.size()), waits.data(), FALSE, waitMs);
             if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+            if (wr == WAIT_TIMEOUT) {
+                if (hDir == INVALID_HANDLE_VALUE && !dirCopy.empty()) {
+                    hDir = FindFirstChangeNotificationW(dirCopy.c_str(), FALSE,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+                    if (hDir == INVALID_HANDLE_VALUE) continue;
+                } else {
+                    continue;
+                }
+            }
 
             if (hDir != INVALID_HANDLE_VALUE && wr == WAIT_OBJECT_0 + 2) {
                 if (WaitForSingleObject(stopWatchEvent_, 150) == WAIT_OBJECT_0) break;
@@ -544,6 +582,21 @@ bool RightDockOverlay::isGpuLiquidGlassActive() const noexcept {
     return folderGlass_.isGpuActive();
 }
 
+void RightDockOverlay::syncFolderLiveBackdrop(bool enable) {
+    const bool want = enable && folderHwnd_ && !allowCapture_ && !testExternalItems_ &&
+        folderExcludeFromCaptureOk_ && folderGlass_.isGpuActive() && folderWinW_ > 0 && folderWinH_ > 0;
+    if (!want) {
+        if (folderLiveBackdropOn_) {
+            folderGlass_.setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+            folderLiveBackdropOn_ = false;
+        }
+        return;
+    }
+    folderGlass_.setLiveBackdropActive(true, folderHwnd_, kMsgFolderBackdropFrame,
+        folderWinX_, folderWinY_, folderWinW_, folderWinH_);
+    folderLiveBackdropOn_ = true;
+}
+
 void RightDockOverlay::ensureLayoutsAndBackdrops(bool recaptureFolderBg, bool recapturePillBg, bool recaptureZoomBg) {
     (void)recapturePillBg;
     const auto snap = controller_.buildSnapshot();
@@ -577,8 +630,10 @@ void RightDockOverlay::ensureLayoutsAndBackdrops(bool recaptureFolderBg, bool re
         folderAnchorXInWin_ = padLeft + static_cast<float>(fw);
         folderAnchorYInWin_ = padY + static_cast<float>(fh) * 0.5f;
 
+        bool folderBoundsChanged = false;
         if (nX != folderWinX_ || nY != folderWinY_ || nW != folderWinW_ || nH != folderWinH_) {
             folderWinX_ = nX; folderWinY_ = nY; folderWinW_ = nW; folderWinH_ = nH;
+            folderBoundsChanged = true;
             SetWindowPos(folderHwnd_, nullptr, folderWinX_, folderWinY_, folderWinW_, folderWinH_, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if (folderGlass_.hasGpuPipeline()) {
@@ -586,6 +641,9 @@ void RightDockOverlay::ensureLayoutsAndBackdrops(bool recaptureFolderBg, bool re
             folderGlass_.ensureUiTextureSize(fw, fh);
             if ((recaptureFolderBg || testExternalItems_) && !IsWindowVisible(folderHwnd_)) {
                 folderGlass_.captureScreenRectAsBg(folderWinX_, folderWinY_, folderWinW_, folderWinH_, testExternalItems_);
+            }
+            if (folderBoundsChanged && folderLiveBackdropOn_) {
+                syncFolderLiveBackdrop(true);
             }
         }
     }
@@ -834,66 +892,79 @@ bool RightDockOverlay::renderPillToPixelsForTest(PreviewPixels& outPixels) {
     return !outPixels.bgra.empty();
 }
 
-void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap) {
-    const float d = dpiScale_;
-    if (!folderGlass_.ensureTexts(d)) return;
-    auto* rt = folderGlass_.beginUiDraw();
+void RightDockOverlay::drawFolderUiContents(
+    ID2D1RenderTarget* rt,
+    ID2D1DeviceContext* dc,
+    std::unordered_map<std::wstring, GlassCachedBitmap>& bmpCache,
+    const core::RightDockSnapshot& snap,
+    float offsetX,
+    float offsetY,
+    float opacityMul) {
     if (!rt) return;
-
+    const float d = dpiScale_;
+    const float op = std::clamp(opacityMul, 0.0f, 1.0f);
     const auto& cfg = controller_.config();
     const auto& texts = folderGlass_.texts();
 
+    auto offR = [offsetX, offsetY](const RectF& r) noexcept -> RectF {
+        return RectF{ r.left + offsetX, r.top + offsetY, r.right + offsetX, r.bottom + offsetY };
+    };
+
     ComPtr<ID2D1SolidColorBrush> textPri, textSec, chipBg, chipRim, hoverFill, hoverRim, scrollB, iconShadow;
     if (darkWallpaper_) {
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(252, 253, 255, 0.98f), &textPri);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(232, 236, 245, 0.78f), &textSec);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.14f), &chipBg);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.30f), &chipRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.24f), &hoverFill);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.56f), &hoverRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.38f), &scrollB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(0, 0, 0, 0.52f), &iconShadow);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(252, 253, 255, 0.98f * op), &textPri);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(232, 236, 245, 0.78f * op), &textSec);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.14f * op), &chipBg);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.30f * op), &chipRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.24f * op), &hoverFill);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.56f * op), &hoverRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.38f * op), &scrollB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(0, 0, 0, 0.52f * op), &iconShadow);
     } else {
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 22, 26, 0.96f), &textPri);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(46, 50, 58, 0.72f), &textSec);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.42f), &chipBg);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.78f), &chipRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.62f), &hoverFill);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(10, 132, 255, 0.46f), &hoverRim);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f), &scrollB);
-        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.40f), &iconShadow);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 22, 26, 0.96f * op), &textPri);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(46, 50, 58, 0.72f * op), &textSec);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.42f * op), &chipBg);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.78f * op), &chipRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.62f * op), &hoverFill);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(10, 132, 255, 0.46f * op), &hoverRim);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(60, 64, 72, 0.32f * op), &scrollB);
+        rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.40f * op), &iconShadow);
     }
+    if (!textPri || !textSec) return;
 
     const std::wstring headerTitle = cfg.folderTitle.empty() ? L"隔空传送" : cfg.folderTitle;
+    const RectF titleRc = offR(snap.folderButtons.titleRect);
     if (texts.title) {
         if (darkWallpaper_ && iconShadow) {
-            const D2D1_RECT_F sRc = D2D1::RectF(snap.folderButtons.titleRect.left, snap.folderButtons.titleRect.top + 1.0f * d,
-                snap.folderButtons.titleRect.right, snap.folderButtons.titleRect.bottom + 1.0f * d);
+            const D2D1_RECT_F sRc = D2D1::RectF(titleRc.left, titleRc.top + 1.0f * d,
+                titleRc.right, titleRc.bottom + 1.0f * d);
             rt->DrawText(headerTitle.c_str(), static_cast<UINT32>(headerTitle.size()),
                 texts.title.Get(), sRc, iconShadow.Get());
         }
         rt->DrawText(headerTitle.c_str(), static_cast<UINT32>(headerTitle.size()),
-            texts.title.Get(), glass_ui::toD2Rect(snap.folderButtons.titleRect), textPri.Get());
+            texts.title.Get(), glass_ui::toD2Rect(titleRc), textPri.Get());
     }
 
     const std::wstring countTxt = std::to_wstring(folderBridge_.records().size()) + L" 项";
-    if (auto bPath = glass_ui::buildSquirclePath(folderGlass_.d2dFactory(), snap.folderButtons.badgeRect, 10.5f * d, 1.55f, 3.8f)) {
-        rt->FillGeometry(bPath.Get(), chipBg.Get());
-        rt->DrawGeometry(bPath.Get(), chipRim.Get(), 0.75f * d);
+    const RectF badgeRc = offR(snap.folderButtons.badgeRect);
+    if (auto bPath = glass_ui::buildSquirclePath(folderGlass_.d2dFactory(), badgeRc, 10.5f * d, 1.55f, 3.8f)) {
+        if (chipBg) rt->FillGeometry(bPath.Get(), chipBg.Get());
+        if (chipRim) rt->DrawGeometry(bPath.Get(), chipRim.Get(), 0.75f * d);
     }
     if (texts.badge) {
         rt->DrawText(countTxt.c_str(), static_cast<UINT32>(countTxt.size()),
-            texts.badge.Get(), glass_ui::toD2Rect(snap.folderButtons.badgeRect), textSec.Get());
+            texts.badge.Get(), glass_ui::toD2Rect(badgeRc), textSec.Get());
     }
 
-    auto drawCircleBtn = [&](const RectF& br, core::DrawerButtonHit id) {
+    auto drawCircleBtn = [&](const RectF& rawBr, core::DrawerButtonHit id) {
+        const RectF br = offR(rawBr);
         const bool hov = (snap.hoveredFolderBtn == id);
         const float cx = (br.left + br.right) * 0.5f;
         const float cy = (br.top + br.bottom) * 0.5f;
         const float r = std::min(br.width(), br.height()) * 0.5f;
         const D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r);
-        rt->FillEllipse(el, hov ? hoverFill.Get() : chipBg.Get());
-        rt->DrawEllipse(el, hov ? hoverRim.Get() : chipRim.Get(), 0.90f * d);
+        if (ID2D1Brush* fillBr = hov ? hoverFill.Get() : chipBg.Get()) rt->FillEllipse(el, fillBr);
+        if (ID2D1Brush* rimBr = hov ? hoverRim.Get() : chipRim.Get()) rt->DrawEllipse(el, rimBr, 0.90f * d);
         ID2D1Brush* fg = hov ? textPri.Get() : textSec.Get();
         if (id == core::DrawerButtonHit::OpenFolder) {
             glass_ui::drawVectorFolderIcon(rt, folderGlass_.roundStroke(), br, d, fg);
@@ -907,7 +978,7 @@ void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap
     drawCircleBtn(snap.folderButtons.refreshBtn,    core::DrawerButtonHit::Refresh);
     drawCircleBtn(snap.folderButtons.collapseBtn,   core::DrawerButtonHit::Collapse);
 
-    const RectF& vp = snap.folderViewportLocal;
+    const RectF vp = offR(snap.folderViewportLocal);
     rt->PushAxisAlignedClip(glass_ui::toD2Rect(vp), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     const auto& recs = folderBridge_.records();
@@ -918,25 +989,24 @@ void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap
                 glass_ui::toD2Rect(vp), textSec.Get());
         }
     } else {
-        auto& bmpCache = folderGlass_.gpuBmpCache();
         for (const auto& tv : snap.tiles) {
             if (tv.itemIndex < 0 || static_cast<size_t>(tv.itemIndex) >= recs.size()) continue;
             const auto& rec = recs[static_cast<size_t>(tv.itemIndex)];
-            const RectF& tr = tv.tileRectLocal;
+            const RectF tr = offR(tv.tileRectLocal);
 
             if (tv.hoverAlpha > 0.01f) {
                 if (auto tileSq = glass_ui::buildSquirclePath(folderGlass_.d2dFactory(), tr, 17.0f * d, 1.60f, 3.8f)) {
                     ComPtr<ID2D1SolidColorBrush> hFill, hRim;
                     rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.22f * tv.hoverAlpha)
-                                       : glass_ui::rgbaF(255, 255, 255, 0.56f * tv.hoverAlpha),
+                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.22f * tv.hoverAlpha * op)
+                                       : glass_ui::rgbaF(255, 255, 255, 0.56f * tv.hoverAlpha * op),
                         &hFill);
                     rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.50f * tv.hoverAlpha)
-                                       : glass_ui::rgbaF(10, 132, 255, 0.46f * tv.hoverAlpha),
+                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.50f * tv.hoverAlpha * op)
+                                       : glass_ui::rgbaF(10, 132, 255, 0.46f * tv.hoverAlpha * op),
                         &hRim);
-                    rt->FillGeometry(tileSq.Get(), hFill.Get());
-                    rt->DrawGeometry(tileSq.Get(), hRim.Get(), 1.0f * d);
+                    if (hFill) rt->FillGeometry(tileSq.Get(), hFill.Get());
+                    if (hRim) rt->DrawGeometry(tileSq.Get(), hRim.Get(), 1.0f * d);
                 }
             }
 
@@ -949,8 +1019,12 @@ void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap
                 cx + effIconSz * 0.5f, cy + effIconSz * 0.5f);
 
             if (ID2D1Bitmap* bmp = folderGlass_.resolveBitmap(rt, bmpCache, rec)) {
-                rt->DrawBitmap(bmp, iconDst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-            } else {
+                if (dc) {
+                    dc->DrawBitmap(bmp, iconDst, op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                } else {
+                    rt->DrawBitmap(bmp, iconDst, op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+            } else if (chipBg) {
                 const RectF ph{ iconDst.left + 4.0f * d, iconDst.top + 4.0f * d,
                     iconDst.right - 4.0f * d, iconDst.bottom - 4.0f * d };
                 if (auto pSq = glass_ui::buildSquirclePath(folderGlass_.d2dFactory(), ph, 13.0f * d, 1.60f, 3.8f)) {
@@ -973,14 +1047,14 @@ void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap
     }
     rt->PopAxisAlignedClip();
 
-    if (snap.maxScrollPx > 1.0f) {
+    if (snap.maxScrollPx > 1.0f && scrollB) {
         const float trackH = vp.height() - 8.0f * d;
         const float totalH = vp.height() + snap.maxScrollPx;
         const float thumbH = std::max(24.0f * d, trackH * (vp.height() / std::max(1.0f, totalH)));
         const float ratio = std::clamp(snap.scrollOffsetPx / snap.maxScrollPx, 0.0f, 1.0f);
         const float thumbY = vp.top + 4.0f * d + (trackH - thumbH) * ratio;
         const float thumbW = 4.0f * d;
-        const float thumbX = snap.folderRectScreen.width() - 9.0f * d;
+        const float thumbX = offsetX + snap.folderRectScreen.width() - 9.0f * d;
         rt->FillRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(thumbX, thumbY, thumbX + thumbW, thumbY + thumbH), thumbW * 0.5f, thumbW * 0.5f), scrollB.Get());
     }
@@ -988,20 +1062,31 @@ void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap
     if (snap.toastAlpha > 0.02f && !snap.toastText.empty() && texts.toastText) {
         const float tw = std::min(snap.folderRectScreen.width() - 36.0f * d, 250.0f * d);
         const float th = 28.0f * d;
-        const float tl = (snap.folderRectScreen.width() - tw) * 0.5f;
-        const float tt = snap.folderRectScreen.height() - th - 12.0f * d;
+        const float tl = offsetX + (snap.folderRectScreen.width() - tw) * 0.5f;
+        const float tt = offsetY + snap.folderRectScreen.height() - th - 12.0f * d;
         const RectF tRc{ tl, tt, tl + tw, tt + th };
         if (auto tSq = glass_ui::buildSquirclePath(folderGlass_.d2dFactory(), tRc, 14.0f * d, 1.55f, 3.8f)) {
             ComPtr<ID2D1SolidColorBrush> tBg, tRim, tFg;
-            rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 140, 78, 0.88f * snap.toastAlpha), &tBg);
-            rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.65f * snap.toastAlpha), &tRim);
-            rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.98f * snap.toastAlpha), &tFg);
-            rt->FillGeometry(tSq.Get(), tBg.Get());
-            rt->DrawGeometry(tSq.Get(), tRim.Get(), 0.95f * d);
-            rt->DrawText(snap.toastText.c_str(), static_cast<UINT32>(snap.toastText.size()),
-                texts.toastText.Get(), glass_ui::toD2Rect(tRc), tFg.Get());
+            rt->CreateSolidColorBrush(glass_ui::rgbaF(20, 140, 78, 0.88f * snap.toastAlpha * op), &tBg);
+            rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.65f * snap.toastAlpha * op), &tRim);
+            rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.98f * snap.toastAlpha * op), &tFg);
+            if (tBg) rt->FillGeometry(tSq.Get(), tBg.Get());
+            if (tRim) rt->DrawGeometry(tSq.Get(), tRim.Get(), 0.95f * d);
+            if (tFg) {
+                rt->DrawText(snap.toastText.c_str(), static_cast<UINT32>(snap.toastText.size()),
+                    texts.toastText.Get(), glass_ui::toD2Rect(tRc), tFg.Get());
+            }
         }
     }
+}
+
+void RightDockOverlay::renderFolderUiTexture(const core::RightDockSnapshot& snap) {
+    const float d = dpiScale_;
+    if (!folderGlass_.ensureTexts(d)) return;
+    auto* rt = folderGlass_.beginUiDraw();
+    if (!rt) return;
+
+    drawFolderUiContents(rt, rt, folderGlass_.gpuBmpCache(), snap, 0.0f, 0.0f, 1.0f);
 
     folderGlass_.endUiDraw();
     folderUiDirty_ = false;
@@ -1045,7 +1130,7 @@ void RightDockOverlay::renderFolderFrame(const core::RightDockSnapshot& snap, Pr
 
     const int dibW = std::max(1, folderWinW_);
     const int dibH = std::max(1, folderWinH_);
-    if (!folderGlass_.ensureDibSurface(fallbackFolder_, dibW, dibH)) return;
+    if (!folderGlass_.ensureDibSurface(fallbackFolder_, dibW, dibH) || !folderGlass_.ensureTexts(dpiScale_)) return;
     auto* rt = fallbackFolder_.rt.Get();
     const RectF cardLocal{
         folderAnchorXInWin_ - fw + (outTestPixels ? 0.0f : snap.folderTranslateX),
@@ -1060,10 +1145,13 @@ void RightDockOverlay::renderFolderFrame(const core::RightDockSnapshot& snap, Pr
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
     ComPtr<ID2D1SolidColorBrush> bg, rim;
     const float op = outTestPixels ? 1.0f : snap.folderOpacity;
-    rt->CreateSolidColorBrush(glass_ui::rgbaF(26, 28, 36, 0.86f * op), &bg);
-    rt->CreateSolidColorBrush(glass_ui::rgbaF(255, 255, 255, 0.72f * op), &rim);
-    rt->FillGeometry(sq.Get(), bg.Get());
-    rt->DrawGeometry(sq.Get(), rim.Get(), 1.3f * dpiScale_);
+    rt->CreateSolidColorBrush(
+        darkWallpaper_ ? glass_ui::rgbaF(26, 28, 36, 0.88f * op) : glass_ui::rgbaF(246, 248, 252, 0.92f * op), &bg);
+    rt->CreateSolidColorBrush(
+        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.56f * op) : glass_ui::rgbaF(255, 255, 255, 0.86f * op), &rim);
+    if (bg) rt->FillGeometry(sq.Get(), bg.Get());
+    if (rim) rt->DrawGeometry(sq.Get(), rim.Get(), 1.3f * dpiScale_);
+    drawFolderUiContents(rt, nullptr, fallbackFolder_.bmpCache, snap, cardLocal.left, cardLocal.top, op);
     rt->EndDraw();
     fallbackFolder_.copyToDibBits();
 
@@ -1256,6 +1344,7 @@ void RightDockOverlay::syncVisibility(const core::RightDockSnapshot& snap) {
             lastFolderShown_ = want;
             ShowWindow(folderHwnd_, want ? SW_SHOWNOACTIVATE : SW_HIDE);
         }
+        syncFolderLiveBackdrop(want && controller_.config().enabled);
     }
     if (wechatZoomHwnd_) {
         const bool want = snap.wechatZoomLayerVisible && !snap.fullscreenHidden;
@@ -1270,10 +1359,14 @@ void RightDockOverlay::syncVisibility(const core::RightDockSnapshot& snap) {
             wechatHiddenForFullscreen_ = wechatTargetHwnd_;
         }
     } else if (wechatHiddenForFullscreen_) {
-        if (IsWindow(wechatHiddenForFullscreen_) &&
-            snap.wechatState == core::RightWeChatAnimState::Expanded &&
-            !IsWindowVisible(wechatHiddenForFullscreen_)) {
-            ShowWindow(wechatHiddenForFullscreen_, SW_SHOWNOACTIVATE);
+        if (IsWindow(wechatHiddenForFullscreen_) && !IsWindowVisible(wechatHiddenForFullscreen_)) {
+            if (snap.wechatState == core::RightWeChatAnimState::Expanded) {
+                ShowWindow(wechatHiddenForFullscreen_, SW_SHOWNOACTIVATE);
+                applyWeChatDockedWindow(snap);
+            } else {
+                // Never strand WeChat SW_HIDE if dock was collapsed/disabled during fullscreen.
+                ShowWindow(wechatHiddenForFullscreen_, SW_SHOWNOACTIVATE);
+            }
         }
         wechatHiddenForFullscreen_ = nullptr;
     }
@@ -1282,9 +1375,9 @@ void RightDockOverlay::syncVisibility(const core::RightDockSnapshot& snap) {
 
 HWND RightDockOverlay::findWeChatMainWindow() const {
     if (testIsolateExternal_) return nullptr;
-    if (wechatHiddenByUs_ && IsWindow(wechatHiddenByUs_)) return wechatHiddenByUs_;
-    if (wechatHiddenForFullscreen_ && IsWindow(wechatHiddenForFullscreen_)) return wechatHiddenForFullscreen_;
-    if (wechatTargetHwnd_ && IsWindow(wechatTargetHwnd_) &&
+    if (wechatHiddenByUs_ && isHwndWeChatProcess(wechatHiddenByUs_)) return wechatHiddenByUs_;
+    if (wechatHiddenForFullscreen_ && isHwndWeChatProcess(wechatHiddenForFullscreen_)) return wechatHiddenForFullscreen_;
+    if (wechatTargetHwnd_ && isHwndWeChatProcess(wechatTargetHwnd_) &&
         (IsWindowVisible(wechatTargetHwnd_) || IsIconic(wechatTargetHwnd_))) {
         return wechatTargetHwnd_;
     }
@@ -1356,15 +1449,26 @@ bool RightDockOverlay::captureWindowToZoomSrv(HWND targetHwnd) {
             void* bits = nullptr;
             if (HBITMAP hbm = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0); hbm && bits) {
                 HGDIOBJ old = SelectObject(memDc, hbm);
-                if (PrintWindow(targetHwnd, memDc, PW_RENDERFULLCONTENT) ||
-                    PrintWindow(targetHwnd, memDc, 0)) {
-                    auto* bytes = static_cast<uint8_t*>(bits);
-                    const size_t totalBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-                    bool got = false;
+                auto hasVisiblePixels = [](const uint8_t* p, size_t totalBytes) noexcept {
                     for (size_t i = 0; i + 3 < totalBytes; i += 64) {
-                        if ((bytes[i] | bytes[i + 1] | bytes[i + 2]) > 8) { got = true; break; }
+                        if ((p[i] | p[i + 1] | p[i + 2]) > 8) return true;
                     }
-                    if (got) {
+                    return false;
+                };
+                auto* bytes = static_cast<uint8_t*>(bits);
+                const size_t totalBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+                bool got = false;
+                if (PrintWindow(targetHwnd, memDc, PW_RENDERFULLCONTENT)) {
+                    got = hasVisiblePixels(bytes, totalBytes);
+                }
+                if (!got) {
+                    std::memset(bytes, 0, totalBytes);
+                    if (PrintWindow(targetHwnd, memDc, 0)) {
+                        got = hasVisiblePixels(bytes, totalBytes);
+                    }
+                }
+                if (got) {
+                    if (true) {
                         for (size_t i = 3; i < totalBytes; i += 4) bytes[i] = 255;
                         bool texReady = (wcFrameTex_ != nullptr && wcFrameW_ == w && wcFrameH_ == h);
                         if (!texReady) {
@@ -1469,6 +1573,8 @@ void RightDockOverlay::onAnimTick(double nowMs) {
     const bool hadGlintDirty = folderGlintDirty_;
     folderGlintDirty_ = false;
 
+    bool wechatBecameReady = false;
+    bool wechatTimedOut = false;
     if (waitingWeChatUntilMs_ > 0.0 && (nowMs - lastWeChatLaunchCheckMs_ >= 240.0 || nowMs >= waitingWeChatUntilMs_)) {
         lastWeChatLaunchCheckMs_ = nowMs;
         if (HWND hw = findWeChatMainWindow()) {
@@ -1478,14 +1584,21 @@ void RightDockOverlay::onAnimTick(double nowMs) {
             controller_.markWeChatLiveWindowReady(true);
             captureWindowToZoomSrv(hw);
             pillUiDirty_ = true;
+            wechatBecameReady = true;
         } else if (nowMs >= waitingWeChatUntilMs_) {
             waitingWeChatUntilMs_ = -1.0;
+            wechatTimedOut = true;
+            controller_.markWeChatLiveWindowReady(false);
+            if (controller_.isWeChatExpandedOrAnimating()) {
+                controller_.setWeChatOpen(false, nowMs);
+            }
+            pillUiDirty_ = true;
         }
     }
 
     const bool changed = controller_.tick(nowMs);
     syncPacer(nowMs);
-    if (!changed && !prevAnim && !hadGlintDirty) return;
+    if (!changed && !prevAnim && !hadGlintDirty && !wechatBecameReady && !wechatTimedOut) return;
 
     const auto snap = controller_.buildSnapshot();
     if (std::fabs(snap.dragDropHighlightAlpha - prevSnap.dragDropHighlightAlpha) > 0.01f ||
@@ -1512,7 +1625,7 @@ void RightDockOverlay::onAnimTick(double nowMs) {
     }
 
     if (snap.wechatState == core::RightWeChatAnimState::Expanded &&
-        prevSnap.wechatState != core::RightWeChatAnimState::Expanded) {
+        (prevSnap.wechatState != core::RightWeChatAnimState::Expanded || wechatBecameReady)) {
         applyWeChatDockedWindow(snap);
     }
 
@@ -1520,6 +1633,9 @@ void RightDockOverlay::onAnimTick(double nowMs) {
     renderFolderFrame(snap);
     renderWeChatZoomFrame(snap);
     syncVisibility(snap);
+    if (wechatTimedOut && callbacks_.onExpandedStateChanged) {
+        callbacks_.onExpandedStateChanged();
+    }
 }
 
 void RightDockOverlay::showFolderItemContextMenu(int itemIndex, int screenX, int screenY) {
@@ -1551,7 +1667,7 @@ void RightDockOverlay::showFolderItemContextMenu(int itemIndex, int screenX, int
 
     if (cmd == kCmdCopy) {
         bool hasBmp = false;
-        if (copyFileAndImageToClipboard(item.parsingPath, hasBmp)) {
+        if (copyFileAndImageToClipboard(item.parsingPath, hasBmp, folderHwnd_)) {
             const double nowMs = currentClockMs();
             controller_.triggerCopyToast(hasBmp ? L"✓ 已复制图片与文件，可 Ctrl+V" : L"✓ 已复制文件，可 Ctrl+V", nowMs);
             syncPacer(nowMs);
@@ -1686,6 +1802,27 @@ LRESULT RightDockOverlay::handlePillMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
             if (!controller_.config().enabled || controller_.isFullscreenHidden() || testIsolateExternal_) {
                 return 0;
             }
+            if (wechatHiddenByUs_ && (!isHwndWeChatProcess(wechatHiddenByUs_) || IsWindowVisible(wechatHiddenByUs_))) {
+                wechatHiddenByUs_ = nullptr;
+            }
+            const auto preSnap = controller_.buildSnapshot();
+            if (preSnap.wechatState == core::RightWeChatAnimState::Expanded && waitingWeChatUntilMs_ <= 0.0) {
+                const bool targetAliveVisible = wechatTargetHwnd_ && isHwndWeChatProcess(wechatTargetHwnd_) &&
+                    (IsWindowVisible(wechatTargetHwnd_) || IsIconic(wechatTargetHwnd_));
+                if (!targetAliveVisible) {
+                    wechatTargetHwnd_ = nullptr;
+                    controller_.markWeChatLiveWindowReady(false);
+                    const double nowMs = currentClockMs();
+                    controller_.setWeChatOpen(false, nowMs);
+                    syncPacer(nowMs);
+                    pillUiDirty_ = true;
+                    const auto snap = controller_.buildSnapshot();
+                    renderPillFrame(snap);
+                    renderWeChatZoomFrame(snap);
+                    syncVisibility(snap);
+                    if (callbacks_.onExpandedStateChanged) callbacks_.onExpandedStateChanged();
+                }
+            }
             const bool alive = (findWeChatMainWindow() != nullptr);
             if (alive != controller_.wechatRunning()) {
                 controller_.setWeChatRunning(alive);
@@ -1750,7 +1887,7 @@ LRESULT RightDockOverlay::handlePillMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const bool wasPressed = pillPressed_;
         pillPressed_ = false;
         if (GetCapture() == hwnd) ReleaseCapture();
-        (void)wasPressed;
+        if (!wasPressed) return 0;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         const auto [lx, ly] = screenToPillLocal(pt.x, pt.y);
@@ -1833,6 +1970,13 @@ LRESULT RightDockOverlay::handleFolderMessage(HWND hwnd, UINT msg, WPARAM wp, LP
         pacer_.acknowledgeDelayTick();
         onAnimTick(currentClockMs());
         return 0;
+    case kMsgFolderBackdropFrame: {
+        const auto snap = controller_.buildSnapshot();
+        if (snap.folderVisible && IsWindowVisible(hwnd) && folderGlass_.consumeLiveBackdropFrame()) {
+            renderFolderFrame(snap);
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         if (menuOpen_) return 0;
         folderPressed_ = true;
@@ -1840,8 +1984,7 @@ LRESULT RightDockOverlay::handleFolderMessage(HWND hwnd, UINT msg, WPARAM wp, LP
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         const auto [lx, ly] = screenToSheetLocal(pt.x, pt.y);
-        const auto res = controller_.onFolderClickLocal(lx, ly, false, currentClockMs());
-        dragCandidateIdx_ = (res.action == core::RightFolderAction::CopyItem) ? res.itemIndex : -1;
+        dragCandidateIdx_ = controller_.hitTestFolderTileLocal(lx, ly);
         dragStartPt_ = pt;
         didStartDrag_ = false;
         return 0;
@@ -1929,11 +2072,18 @@ LRESULT RightDockOverlay::handleFolderMessage(HWND hwnd, UINT msg, WPARAM wp, LP
             res.itemIndex >= 0 && static_cast<size_t>(res.itemIndex) < folderBridge_.records().size()) {
             const auto& item = folderBridge_.records()[static_cast<size_t>(res.itemIndex)].item;
             bool hasBmp = false;
-            if (copyFileAndImageToClipboard(item.parsingPath, hasBmp)) {
+            if (copyFileAndImageToClipboard(item.parsingPath, hasBmp, folderHwnd_)) {
                 controller_.triggerCopyToast(hasBmp ? L"✓ 已复制图片与文件，可直接 Ctrl+V" : L"✓ 已复制文件，可直接 Ctrl+V", nowMs);
             }
         } else if (res.action == core::RightFolderAction::OpenExplorer) {
-            DesktopItemsBridge::openDirectoryPath(resolvedFolderDir_);
+            if (!resolvedFolderDir_.empty()) {
+                std::error_code ec;
+                if (!std::filesystem::exists(resolvedFolderDir_, ec)) {
+                    std::filesystem::create_directories(resolvedFolderDir_, ec);
+                }
+                DesktopItemsBridge::openDirectoryPath(resolvedFolderDir_);
+                requestFolderRefresh();
+            }
         } else if (res.action == core::RightFolderAction::Refresh) {
             requestFolderRefresh();
         }

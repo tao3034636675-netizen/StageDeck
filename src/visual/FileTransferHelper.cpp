@@ -240,7 +240,7 @@ bool startOleFileDrag(const std::wstring& filePath) {
     return (hr == DRAGDROP_S_DROP);
 }
 
-bool copyFileAndImageToClipboard(const std::wstring& filePath, bool& outIncludedBitmap) {
+bool copyFileAndImageToClipboard(const std::wstring& filePath, bool& outIncludedBitmap, HWND ownerHwnd) {
     outIncludedBitmap = false;
     if (filePath.empty()) return false;
 
@@ -250,7 +250,7 @@ bool copyFileAndImageToClipboard(const std::wstring& filePath, bool& outIncluded
 
     bool opened = false;
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (OpenClipboard(nullptr)) {
+        if (OpenClipboard(ownerHwnd)) {
             opened = true;
             break;
         }

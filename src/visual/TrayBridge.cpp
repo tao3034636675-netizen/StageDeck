@@ -116,6 +116,7 @@ bool containsCaseInsensitive(const std::wstring& hayLower, const std::wstring& n
 
 struct LiveProcInfo {
     uint32_t pid = 0;
+    uint32_t parentPid = 0;
     std::wstring path;
     std::wstring pathLower;
     std::wstring fileLower;
@@ -131,19 +132,25 @@ std::vector<LiveProcInfo> snapshotLiveProcesses() {
     pe.dwSize = sizeof(pe);
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
         if (pe.th32ProcessID <= 4) continue;
+        LiveProcInfo info{};
+        info.pid = pe.th32ProcessID;
+        info.parentPid = pe.th32ParentProcessID;
         HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-        if (!hp) continue;
-        wchar_t buf[1024]{};
-        DWORD len = static_cast<DWORD>(std::size(buf));
-        if (QueryFullProcessImageNameW(hp, 0, buf, &len) && len > 0) {
-            LiveProcInfo info{};
-            info.pid = pe.th32ProcessID;
-            info.path.assign(buf, len);
-            info.pathLower = toLowerCopy(info.path);
-            info.fileLower = fileNameOnlyLower(info.pathLower);
+        if (hp) {
+            wchar_t buf[1024]{};
+            DWORD len = static_cast<DWORD>(std::size(buf));
+            if (QueryFullProcessImageNameW(hp, 0, buf, &len) && len > 0) {
+                info.path.assign(buf, len);
+                info.pathLower = toLowerCopy(info.path);
+                info.fileLower = fileNameOnlyLower(info.pathLower);
+                list.push_back(std::move(info));
+            }
+            CloseHandle(hp);
+        } else if (GetLastError() == ERROR_ACCESS_DENIED && pe.szExeFile[0] != L'\0') {
+            // Protected Process Light (PPL) / antivirus tray apps: preserve filename so they aren't silently dropped.
+            info.fileLower = toLowerCopy(pe.szExeFile);
             list.push_back(std::move(info));
         }
-        CloseHandle(hp);
     }
     CloseHandle(snap);
     return list;
@@ -156,6 +163,11 @@ bool findLiveUiaTrayButton(
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IUIAutomation), reinterpret_cast<void**>(outUia.GetAddressOf()))) || !outUia) {
         return false;
+    }
+    // Prevent hung Explorer shell from freezing StageDeck's UI thread during UIA lookup.
+    ComPtr<IUIAutomation6> uia6;
+    if (SUCCEEDED(outUia.As(&uia6)) && uia6) {
+        uia6->put_TransactionTimeout(250);
     }
 
     const std::wstring tipLower = toLowerCopy(app.tooltip);
@@ -192,7 +204,8 @@ bool findLiveUiaTrayButton(
             const bool matched =
                 (!tipLower.empty() && containsCaseInsensitive(elName, tipLower)) ||
                 (!nameLower.empty() && containsCaseInsensitive(elName, nameLower)) ||
-                (!stemLower.empty() && containsCaseInsensitive(elName, stemLower));
+                (stemLower.size() >= 3 && containsCaseInsensitive(elName, stemLower)) ||
+                (!stemLower.empty() && elName == stemLower);
             if (matched) {
                 outBtn = el;
                 return true;
@@ -241,8 +254,20 @@ HWND findMainWindowForApp(uint32_t pid, const std::wstring& exeNameLower) {
         const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
         if ((ex & WS_EX_TOOLWINDOW) && !(style & WS_VISIBLE)) return TRUE;
 
+        const bool iconic = (IsIconic(hw) != FALSE);
         RECT rc{};
-        if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80) return TRUE;
+        if (iconic) {
+            // Minimized windows report 160x28 from GetWindowRect; validate their restored normal rect instead.
+            WINDOWPLACEMENT wp{};
+            wp.length = sizeof(wp);
+            if (!GetWindowPlacement(hw, &wp) ||
+                (wp.rcNormalPosition.right - wp.rcNormalPosition.left) < 120 ||
+                (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) < 80) {
+                return TRUE;
+            }
+        } else if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80) {
+            return TRUE;
+        }
 
         wchar_t title[128]{};
         const int tlen = GetWindowTextW(hw, title, 128);
@@ -499,13 +524,38 @@ bool TrayBridge::refresh(bool testIsolatedMode) {
     }
 
     const auto liveProcs = snapshotLiveProcesses();
+    // Build PID -> fileLower map so for multi-process apps (Electron/Chromium/etc.) we prefer the root/parent process
+    // whose parent is NOT the same executable rather than an arbitrary renderer child PID.
+    std::unordered_map<uint32_t, std::wstring> pidToFile;
+    pidToFile.reserve(liveProcs.size());
+    for (const auto& p : liveProcs) {
+        pidToFile.emplace(p.pid, p.fileLower);
+    }
+    auto isRootProc = [&](const LiveProcInfo& p) -> bool {
+        auto it = pidToFile.find(p.parentPid);
+        return it == pidToFile.end() || it->second != p.fileLower;
+    };
+    auto preferProc = [&](const LiveProcInfo* cur, const LiveProcInfo& cand) -> bool {
+        if (!cur) return true;
+        const bool curRoot = isRootProc(*cur);
+        const bool candRoot = isRootProc(cand);
+        if (candRoot != curRoot) return candRoot;
+        const bool curHasPath = !cur->path.empty();
+        const bool candHasPath = !cand.path.empty();
+        if (candHasPath != curHasPath) return candHasPath;
+        return cand.pid < cur->pid;
+    };
     std::unordered_map<std::wstring, const LiveProcInfo*> byFullPath;
     std::unordered_map<std::wstring, const LiveProcInfo*> byFileName;
     byFullPath.reserve(liveProcs.size());
     byFileName.reserve(liveProcs.size());
     for (const auto& p : liveProcs) {
-        byFullPath.try_emplace(p.pathLower, &p);
-        byFileName.try_emplace(p.fileLower, &p);
+        if (!p.pathLower.empty()) {
+            auto& slot = byFullPath[p.pathLower];
+            if (preferProc(slot, p)) slot = &p;
+        }
+        auto& fslot = byFileName[p.fileLower];
+        if (preferProc(fslot, p)) fslot = &p;
     }
 
     HKEY hRoot = nullptr;
@@ -573,8 +623,10 @@ bool TrayBridge::refresh(bool testIsolatedMode) {
             live = it->second;
         } else if (auto it2 = byFileName.find(fileLower); it2 != byFileName.end()) {
             live = it2->second;
-            expandedExe = live->path;
-            exeLower = live->pathLower;
+            if (!live->path.empty()) {
+                expandedExe = live->path;
+                exeLower = live->pathLower;
+            }
         }
         if (!live) {
             RegCloseKey(hSub);
@@ -704,6 +756,8 @@ bool TrayBridge::refresh(bool testIsolatedMode) {
         nextHash = fnv1a64(a.tooltip.data(), a.tooltip.size() * sizeof(wchar_t), nextHash);
         const uint64_t validIcon = (a.icon && !a.icon->bgra.empty()) ? 1 : 0;
         nextHash = fnv1a64(&validIcon, sizeof(validIcon), nextHash);
+        const uint8_t prom = a.isPromotedInTaskbar ? 1 : 0;
+        nextHash = fnv1a64(&prom, sizeof(prom), nextHash);
     }
 
     const bool changed = (nextHash != lastListHash_) || (nextApps.size() != apps_.size());

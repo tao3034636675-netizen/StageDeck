@@ -70,7 +70,19 @@ void StripController::setConfig(const StripControllerConfig& config, double nowM
     if (reducedChanged && config_.reducedMotion) {
         tiltAnim_.snap(0.0f);
         slideXAnim_.snap(0.0f);
-        fadeAnim_.snap(state_ == StripAnimState::Hidden ? 0.0f : 1.0f);
+        if (state_ == StripAnimState::Tilting ||
+            state_ == StripAnimState::ShownTilted ||
+            state_ == StripAnimState::SlidingOut) {
+            edgeTimerActive_ = false;
+            leaveHoldActive_ = false;
+            state_ = StripAnimState::Hidden;
+            hoverAnims_.clear();
+            hoveredGroupId_ = 0;
+            hoverLockedByScroll_ = false;
+            fadeAnim_.snap(0.0f);
+        } else {
+            fadeAnim_.snap(state_ == StripAnimState::Hidden ? 0.0f : 1.0f);
+        }
     }
 }
 
@@ -411,6 +423,25 @@ bool StripController::onWheel(int deltaNotches, double nowMs) {
     return true;
 }
 
+bool StripController::setTargetScroll(int target, double nowMs, bool animate) {
+    const int limit = maxScroll();
+    const int clamped = std::clamp(target, 0, limit);
+    if (clamped == targetScroll_ && !scrollAnim_.isActive()) return false;
+    targetScroll_ = clamped;
+    if (!animate || config_.reducedMotion) {
+        scrollAnim_.snap(static_cast<float>(targetScroll_));
+    } else {
+        scrollAnim_.animateTo(
+            static_cast<float>(targetScroll_),
+            nowMs,
+            config_.motion.scroll,
+            config_.motion.speedMultiplier,
+            -1.0f,
+            scrollAnim_.isActive());
+    }
+    return true;
+}
+
 void StripController::startSlidingOutFlat(double nowMs) {
     edgeTimerActive_ = false;
     leaveHoldActive_ = false;
@@ -552,7 +583,8 @@ void StripController::onDragEnd(float xPx, float yPx, double nowMs) {
 
     if (state_ != StripAnimState::DragShown) return;
 
-    if (config_.mode == StripDisplayMode::AlwaysVisible) {
+    if (config_.mode == StripDisplayMode::AlwaysVisible ||
+        (config_.mode == StripDisplayMode::DesktopOnly && desktopContextActive_)) {
         reverseToShownFlat(nowMs);
         if (inStripZoneStay(xPx)) updateHoverFromCursor(nowMs);
         return;

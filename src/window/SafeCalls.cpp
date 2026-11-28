@@ -198,7 +198,7 @@ TimedCall TimedCall::start(HWND hwnd, std::function<void(const CallContext&)> fn
                 std::thread(State::runPoolWorker).detach();
                 ++pool.totalWorkers;
             } catch (const std::system_error&) {
-                if (pool.totalWorkers == 0) {
+                if (pool.idleWorkers == 0) {
                     pool.tasks.pop_back();
                     unregister(hwnd);
                     return call;

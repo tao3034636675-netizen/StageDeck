@@ -172,6 +172,7 @@ struct TopBarWifiNetwork {
     int signalPercent = 0;
     bool secured = true;
     bool connected = false;
+    std::wstring profileName;
 };
 
 struct TopBarBluetoothDevice {

@@ -84,6 +84,7 @@ public:
 
     bool isHidden(HWND hwnd) const noexcept;
     const WindowJournalEntry* findHidden(HWND hwnd) const noexcept;
+    bool updateHiddenOriginalRect(HWND hwnd, const RectPx& newOrigRect);
     size_t hiddenCount() const noexcept { return hidden_.size(); }
     size_t dryRunPlannedCount() const noexcept { return dryRunPlanned_; }
     std::vector<WindowJournalEntry> activeEntries() const;

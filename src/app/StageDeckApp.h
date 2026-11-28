@@ -8,6 +8,7 @@
 #include <array>
 #include <unordered_map>
 #include "window/RescueService.h"
+#include "window/SafeCalls.h"
 #include "window/WindowMover.h"
 #include "window/WindowTracker.h"
 
@@ -267,8 +268,11 @@ private:
     bool updateWindowDragMove(float screenX, float screenY, bool syncOverlay = true);
     bool endWindowDrag(float screenX, float screenY);
     bool cancelWindowDrag();
+    void abortActiveDragCleanup(bool restoreWindow);
     void finalizePendingDragTail();
     void stowDraggedWindowAtPreDragRect(HWND hw, WindowId wid);
+    void transferForegroundAfterStow(HWND stowedHwnd);
+    void restartWatchdogForHotkeyChange();
     void onMoveSizeHookMessage(WPARAM wp, LPARAM lp);
 
     // Strip card long-press / rightward drag into current stage (add group to active stage)
@@ -457,8 +461,15 @@ private:
     bool dragHiddenByUs_ = false;
     bool dragOsMoveCancelled_ = false;
     bool dragEscSawDuringMove_ = false;
+    float dragGrabX_ = 0.0f;
+    float dragGrabY_ = 0.0f;
+    bool dragMovedPastThreshold_ = false;
+    int dragTargetVisSlot_ = 0;
     GroupId dragNewSlot0GroupId_ = 0;
     int lastDragOutcome_ = 0; // 1=Merged, 2=NewCardSlot0, 3=DroppedOutside, 4=Cancelled
+    std::vector<win::safe::MonitorRects> cachedMonitors_;
+    int64_t lastIdentityCheckQpc_ = 0;
+    bool resumeHideAfterWatchdogReady_ = false;
     std::unordered_map<HWND, CachedVisualInfo> cachedVisualInfo_;
     std::unordered_map<HWND, ChromiumWakeWatch> chromiumWatches_;
     uint64_t activeIncomingTx_ = 0;

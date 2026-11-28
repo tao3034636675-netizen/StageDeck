@@ -29,14 +29,28 @@ uint64_t packPoint(POINT p) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(p.x)) << 32) | static_cast<uint32_t>(p.y);
 }
 
-// The hook reports positions beyond the desktop while the pointer is pushed against its border; GetCursorPos does not.
+// The hook reports positions beyond the nearest monitor border while the pointer is pushed against its edge;
+// clamp to that monitor's rcMonitor so mixed-height multi-monitor dead corners don't falsely trigger hook reinstall.
 POINT onDesktop(uint64_t packed) noexcept {
-    const int l = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int t = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int r = l + std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)) - 1;
-    const int b = t + std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN)) - 1;
-    return POINT{ std::clamp(static_cast<int>(static_cast<int32_t>(packed >> 32)), l, r),
-        std::clamp(static_cast<int>(static_cast<int32_t>(static_cast<uint32_t>(packed))), t, b) };
+    POINT p{
+        static_cast<int>(static_cast<int32_t>(packed >> 32)),
+        static_cast<int>(static_cast<int32_t>(static_cast<uint32_t>(packed)))
+    };
+    if (HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi) && mi.rcMonitor.right > mi.rcMonitor.left && mi.rcMonitor.bottom > mi.rcMonitor.top) {
+            return POINT{
+                std::clamp<LONG>(p.x, mi.rcMonitor.left, mi.rcMonitor.right - 1),
+                std::clamp<LONG>(p.y, mi.rcMonitor.top, mi.rcMonitor.bottom - 1)
+            };
+        }
+    }
+    const LONG l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const LONG t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const LONG r = l + std::max<LONG>(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)) - 1;
+    const LONG b = t + std::max<LONG>(1, GetSystemMetrics(SM_CYVIRTUALSCREEN)) - 1;
+    return POINT{ std::clamp<LONG>(p.x, l, r), std::clamp<LONG>(p.y, t, b) };
 }
 
 } // namespace
@@ -76,6 +90,8 @@ void StripInputHook::stop() {
 }
 
 void StripInputHook::install() {
+    leftDownValid_ = false;
+    leftDragged_ = false;
     if (const HHOOK old = hook_.exchange(nullptr)) UnhookWindowsHookEx(old); // Fails harmlessly if Windows removed it.
     const HHOOK h = SetWindowsHookExW(WH_MOUSE_LL, &StripInputHook::hookProc, GetModuleHandleW(nullptr), 0);
     const DWORD err = h ? ERROR_SUCCESS : GetLastError();

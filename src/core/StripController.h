@@ -65,6 +65,7 @@ public:
     void onPointerMove(float xPx, float yPx, double nowMs);
     // Positive deltaNotches scrolls downward (reveals later groups); negative scrolls upward.
     bool onWheel(int deltaNotches, double nowMs);
+    bool setTargetScroll(int target, double nowMs, bool animate = true);
 
     // Advances animations and pending edge/hold timers to nowMs. Returns true if visual state changed.
     bool tick(double nowMs);

@@ -3,7 +3,7 @@
 #include <commctrl.h>
 #include <commoncontrols.h>
 #include <dwmapi.h>
-#include <dxgi.h>
+#include <dxgi1_3.h>
 #include <shellapi.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -446,8 +446,8 @@ struct SourceState {
     ComPtr<ID3D11Texture2D> staging;
     uint32_t stagingWidth = 0;
     uint32_t stagingHeight = 0;
-    std::vector<uint8_t> pixels;
-    std::vector<uint8_t> scratchPixels;
+    uint64_t pixelsHash = 0;
+    bool hasPixelsHash = false;
     CaptureFrameStats stats{};
     bool gpuFastPathConfirmed = false;
     uint32_t retryBackoffMs = 500;
@@ -457,10 +457,27 @@ struct SourceState {
         staging.Reset();
         stagingWidth = 0;
         stagingHeight = 0;
-        std::vector<uint8_t>().swap(pixels);
-        std::vector<uint8_t>().swap(scratchPixels);
     }
 };
+
+uint64_t hashBgraPixels(const std::vector<uint8_t>& pixels) noexcept {
+    // Fast 64-bit FNV-1a over 64-bit words (~0.2 ms for a 1080p frame) so we don't retain a per-window CPU copy.
+    uint64_t h = 14695981039346656037ULL;
+    const size_t n = pixels.size();
+    const uint8_t* p = pixels.data();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 1099511628211ULL;
+    }
+    for (; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 CaptureFrameStats computeAlphaStats(
     const std::vector<uint8_t>& pixels,
@@ -550,12 +567,17 @@ struct CaptureService::Impl {
     direct3d::IDirect3DDevice rtDevice{ nullptr };
     std::unordered_map<HWND, SourceState> sources;
     std::unordered_map<std::wstring, CachedExeIcon> exeIconCache;
+    std::vector<uint8_t> sharedScratch;
     std::shared_ptr<Notifications> notifications = std::make_shared<Notifications>();
     std::thread dispatcher;
     bool sourcesChanged = false;
 
     Impl(ID3D11Device* gpu, HWND window, UINT message) : device(gpu) {
         if (!gpu) throw std::invalid_argument("CaptureService requires a D3D11 device");
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(device.As(&mt)) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+        }
         device->GetImmediateContext(&context);
         ComPtr<IDXGIDevice> dxgi;
         winrt::check_hresult(device.As(&dxgi));
@@ -575,17 +597,19 @@ struct CaptureService::Impl {
         notifications->wake.notify_one();
         sources.clear();
         exeIconCache.clear();
+        std::vector<uint8_t>().swap(sharedScratch);
         if (dispatcher.joinable()) dispatcher.join();
     }
 
-    bool uploadTextureToSource(SourceState& source, uint32_t width, uint32_t height, std::vector<uint8_t>& pixels) {
+    bool uploadTextureToSource(SourceState& source, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels, uint64_t hash) {
         const bool canReuse = source.last.texture && source.last.srv &&
             source.last.width == width && source.last.height == height;
         if (canReuse) {
             context->UpdateSubresource(source.last.texture.Get(), 0, nullptr, pixels.data(), width * 4, 0);
             context->GenerateMips(source.last.srv.Get());
-            source.pixels.swap(pixels);
-            source.stats = computeAlphaStats(source.pixels, width, height, source.stats.frameSeq + 1);
+            source.pixelsHash = hash;
+            source.hasPixelsHash = true;
+            source.stats = computeAlphaStats(pixels, width, height, source.stats.frameSeq + 1);
             return true;
         }
         D3D11_TEXTURE2D_DESC desc{};
@@ -606,13 +630,19 @@ struct CaptureService::Impl {
         image.width = width;
         image.height = height;
         source.last = std::move(image);
-        source.pixels.swap(pixels);
-        source.stats = computeAlphaStats(source.pixels, width, height, source.stats.frameSeq + 1);
+        source.pixelsHash = hash;
+        source.hasPixelsHash = true;
+        source.stats = computeAlphaStats(pixels, width, height, source.stats.frameSeq + 1);
         return true;
     }
 
     bool captureViaPrintWindow(HWND hwnd, SourceState& source) {
-        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsHungAppWindow(hwnd)) return false;
+        // Hung-window isolation: probe responsiveness before calling synchronous PrintWindow on UI thread.
+        DWORD_PTR pingRes = 0;
+        if (!SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &pingRes)) {
+            return false;
+        }
         bool isUlw = false;
         bool hasColorKey = false;
         COLORREF keyColor = 0;
@@ -663,31 +693,36 @@ struct CaptureService::Impl {
         if (pwOk) {
             const auto* srcBytes = static_cast<const uint8_t*>(bitsVoid);
             const size_t dstStride = static_cast<size_t>(cropW) * 4u;
-            source.scratchPixels.resize(dstStride * static_cast<size_t>(cropH));
+            sharedScratch.resize(dstStride * static_cast<size_t>(cropH));
             for (int y = 0; y < cropH; ++y) {
                 const uint8_t* srcRow = srcBytes + (static_cast<size_t>(cropY + y) * static_cast<size_t>(fullW) + static_cast<size_t>(cropX)) * 4u;
-                std::memcpy(source.scratchPixels.data() + static_cast<size_t>(y) * dstStride, srcRow, dstStride);
+                std::memcpy(sharedScratch.data() + static_cast<size_t>(y) * dstStride, srcRow, dstStride);
             }
             bool anyNonZero = false;
-            const size_t step = std::max<size_t>(4u, (source.scratchPixels.size() / 4096u) & ~size_t(3u));
-            for (size_t i = 0; i + 3 < source.scratchPixels.size(); i += step) {
-                if (source.scratchPixels[i + 0] != 0 || source.scratchPixels[i + 1] != 0 ||
-                    source.scratchPixels[i + 2] != 0 || source.scratchPixels[i + 3] != 0) {
+            const size_t step = std::max<size_t>(4u, (sharedScratch.size() / 4096u) & ~size_t(3u));
+            for (size_t i = 0; i + 3 < sharedScratch.size(); i += step) {
+                if (sharedScratch[i + 0] != 0 || sharedScratch[i + 1] != 0 ||
+                    sharedScratch[i + 2] != 0 || sharedScratch[i + 3] != 0) {
                     anyNonZero = true;
                     break;
                 }
             }
             if (anyNonZero) {
                 // PrintWindow renders GDI surfaces with un-premultiplied/zero alpha in solid FillRect regions even if a title bar sets alpha=255.
-                fixupNonUlwGdiPixels(source.scratchPixels, false, false, hasColorKey, keyColor);
+                fixupNonUlwGdiPixels(sharedScratch, false, false, hasColorKey, keyColor);
                 source.gpuFastPathConfirmed = false;
-                uploaded = uploadTextureToSource(source, static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH), source.scratchPixels);
+                const uint64_t h = hashBgraPixels(sharedScratch);
+                uploaded = uploadTextureToSource(source, static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH), sharedScratch, h);
             }
         }
 
         DeleteObject(dib);
         DeleteDC(memDc);
         if (screenDc) ReleaseDC(nullptr, screenDc);
+        // Release large 4K scratch memory right after one-shot PrintWindow upload so idle RAM stays lean.
+        if (sharedScratch.capacity() > 4u * 1024u * 1024u) {
+            std::vector<uint8_t>().swap(sharedScratch);
+        }
         return uploaded;
     }
 
@@ -755,9 +790,9 @@ struct CaptureService::Impl {
                     D3D11_MAPPED_SUBRESOURCE mapped{};
                     winrt::check_hresult(context->Map(source.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
                     const size_t stride = static_cast<size_t>(width) * 4;
-                    source.scratchPixels.resize(stride * height);
+                    sharedScratch.resize(stride * height);
                     for (uint32_t y = 0; y < height; ++y)
-                        std::memcpy(source.scratchPixels.data() + y * stride,
+                        std::memcpy(sharedScratch.data() + y * stride,
                             static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, stride);
                     context->Unmap(source.staging.Get(), 0);
 
@@ -765,32 +800,36 @@ struct CaptureService::Impl {
                     bool hasAlpha = false;
                     bool hasRgb = false;
                     bool needsCpuFixup = false;
-                    const size_t step = std::max<size_t>(4u, (source.scratchPixels.size() / 4096u) & ~size_t(3u));
-                    for (size_t i = 0; i + 3 < source.scratchPixels.size(); i += step) {
-                        const uint8_t a = source.scratchPixels[i + 3];
+                    const size_t step = std::max<size_t>(4u, (sharedScratch.size() / 4096u) & ~size_t(3u));
+                    for (size_t i = 0; i + 3 < sharedScratch.size(); i += step) {
+                        const uint8_t a = sharedScratch[i + 3];
                         if (a != 0) hasAlpha = true;
-                        if (source.scratchPixels[i + 0] != 0 || source.scratchPixels[i + 1] != 0 || source.scratchPixels[i + 2] != 0) {
+                        if (sharedScratch[i + 0] != 0 || sharedScratch[i + 1] != 0 || sharedScratch[i + 2] != 0) {
                             hasRgb = true;
                         }
                     }
                     if (!isUlw && (!hasAlpha && hasRgb)) {
-                        fixupNonUlwGdiPixels(source.scratchPixels, false, false, hasColorKey, keyColor);
+                        fixupNonUlwGdiPixels(sharedScratch, false, false, hasColorKey, keyColor);
                         hasAlpha = true;
                         needsCpuFixup = true;
                     } else if (!isUlw && hasColorKey) {
-                        fixupNonUlwGdiPixels(source.scratchPixels, false, true, true, keyColor);
+                        fixupNonUlwGdiPixels(sharedScratch, false, true, true, keyColor);
                         needsCpuFixup = true;
                     }
-                    if (hasAlpha && (source.scratchPixels != source.pixels || source.last.width != width || source.last.height != height)) {
-                        changed = uploadTextureToSource(source, width, height, source.scratchPixels);
-                        if (changed) {
-                            // On Windows 11, rounded DWM corners have alpha=0 at (0,0), so check maxAlpha==255
-                            // and !needsCpuFixup rather than minAlpha==255 to enable the zero-stall GPU fast path.
-                            if (!isUlw && !hasColorKey && lwaAlpha == 255 && !needsCpuFixup &&
-                                incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
-                                source.stats.maxAlpha == 255) {
-                                source.gpuFastPathConfirmed = true;
-                                source.releaseStagingBuffers();
+                    if (hasAlpha) {
+                        const uint64_t nextHash = hashBgraPixels(sharedScratch);
+                        if (!source.hasPixelsHash || nextHash != source.pixelsHash ||
+                            source.last.width != width || source.last.height != height) {
+                            changed = uploadTextureToSource(source, width, height, sharedScratch, nextHash);
+                            if (changed) {
+                                // On Windows 11, rounded DWM corners have alpha=0 at (0,0), so check maxAlpha==255
+                                // and !needsCpuFixup rather than minAlpha==255 to enable the zero-stall GPU fast path.
+                                if (!isUlw && !hasColorKey && lwaAlpha == 255 && !needsCpuFixup &&
+                                    incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                                    source.stats.maxAlpha == 255) {
+                                    source.gpuFastPathConfirmed = true;
+                                    source.releaseStagingBuffers();
+                                }
                             }
                         }
                     }
@@ -850,6 +889,7 @@ void CaptureService::setSources(std::span<const CaptureSource> sources) {
         state.desiredAllowed = allowed;
         if (!allowed) {
             state.capture.reset();
+            state.releaseStagingBuffers();
             state.allowed = false;
             state.retryBackoffMs = 500;
             state.nextRetryAt = Clock::time_point{};
@@ -875,15 +915,35 @@ void CaptureService::setSources(std::span<const CaptureSource> sources) {
             impl_->sourcesChanged = true;
         } else ++it;
     }
+    bool anyActiveSession = false;
+    for (const auto& [hwnd, state] : impl_->sources) {
+        (void)hwnd;
+        if (state.capture) {
+            anyActiveSession = true;
+            break;
+        }
+    }
+    if (!anyActiveSession) {
+        if (impl_->sharedScratch.capacity() > 4u * 1024u * 1024u) {
+            std::vector<uint8_t>().swap(impl_->sharedScratch);
+        }
+        if (impl_->context) impl_->context->Flush();
+        ComPtr<IDXGIDevice3> dxgi3;
+        if (impl_->device && SUCCEEDED(impl_->device.As(&dxgi3)) && dxgi3) {
+            dxgi3->Trim();
+        }
+    }
 }
 
 bool CaptureService::update() {
-    return update(nullptr);
+    return update(nullptr, nullptr);
 }
 
-bool CaptureService::update(std::vector<HWND>* updatedHwnds) {
+bool CaptureService::update(std::vector<HWND>* updatedHwnds, bool* outSourcesChanged) {
     if (updatedHwnds) updatedHwnds->clear();
-    bool changed = std::exchange(impl_->sourcesChanged, false);
+    const bool srcChanged = std::exchange(impl_->sourcesChanged, false);
+    if (outSourcesChanged) *outSourcesChanged = srcChanged;
+    bool changed = srcChanged;
     const auto now = Clock::now();
     for (auto& [hwnd, state] : impl_->sources) {
         if (!matchesSource({ hwnd, state.pid, state.allowed })) {
@@ -954,6 +1014,12 @@ bool CaptureService::captureSnapshotNow(HWND hwnd, DWORD pid, DWORD timeoutMs) {
         impl_->consume(hwnd, state);
         if (state.capture) state.capture->stop();
         state.capture = std::move(savedCapture);
+        if (!state.capture) {
+            state.releaseStagingBuffers();
+            if (impl_->sharedScratch.capacity() > 4u * 1024u * 1024u) {
+                std::vector<uint8_t>().swap(impl_->sharedScratch);
+            }
+        }
         captured = static_cast<bool>(state.last);
     }
     return captured;
@@ -982,6 +1048,7 @@ bool CaptureService::hasActiveSession(HWND hwnd) const {
 void CaptureService::clear() {
     impl_->sources.clear();
     impl_->exeIconCache.clear();
+    std::vector<uint8_t>().swap(impl_->sharedScratch);
     impl_->sourcesChanged = true;
 }
 

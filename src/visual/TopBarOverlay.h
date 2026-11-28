@@ -43,6 +43,7 @@ public:
 
     bool start(const RECT& monitorRect, float dpiScale, TopBarCallbacks callbacks, bool allowCapture = false);
     void stop();
+    void updateMonitorMetrics(const RECT& monitorRect, float dpiScale);
 
     HWND barHwnd() const noexcept { return barHwnd_; }
     HWND popupHwnd() const noexcept { return popupHwnd_; }
@@ -125,6 +126,7 @@ private:
     void unregisterAppBar();
     void executeAction(core::TopBarActionId action, int param);
     void syncWindowVisibilityAndZOrder(bool forceTopmost = false);
+    void setPopupLiveBackdropEnabled(bool enable, int popX = 0, int popY = 0, int cw = 0, int ch = 0);
     void onPopupAnimTick(double nowMs);
     int popupPadPx() const noexcept;
     void releaseAudioCache();
@@ -133,6 +135,9 @@ private:
     RECT monitorRect_{ 0, 0, 3840, 2160 };
     float dpiScale_ = 1.5f;
     bool allowCapture_ = false;
+    bool comInitialized_ = false;
+    bool popupExcludeFromCaptureOk_ = false;
+    bool popupLiveBackdropOn_ = false;
     TopBarCallbacks callbacks_{};
     core::TopBarController controller_{};
     TopBarRenderer renderer_{};
@@ -162,6 +167,10 @@ private:
     core::ViscousSpring popupMeniscusSpring_{ 0.0f };
     double lastPopupAnimMs_ = 0.0;
     ULONGLONG lastBarClickTickMs_ = 0;
+    ULONGLONG lastPopupClickTickMs_ = 0;
+    ULONGLONG volumeWriteHoldUntilMs_ = 0;
+    ULONGLONG brightnessWriteHoldUntilMs_ = 0;
+    ULONGLONG btWriteHoldUntilMs_ = 0;
     float lastBarMoveX_ = -9999.0f;
     float lastBarMoveY_ = -9999.0f;
     float popupPhaseTimeSec_ = 0.0f;
@@ -183,8 +192,14 @@ private:
     bool metricsWake_ = false;
     bool metricsWantProcesses_ = false;
     bool metricsForceHardware_ = false;
+    HMONITOR metricsTargetMon_ = nullptr;
     bool hasPendingBrightnessWrite_ = false;
     int pendingBrightnessTarget_ = 70;
+    bool hasPendingBtWrite_ = false;
+    bool pendingBtTarget_ = false;
+    bool hasPendingWifiOp_ = false;
+    bool pendingWifiConnect_ = false;
+    std::wstring pendingWifiProfile_;
     core::TopBarPopupKind workerPopupKind_ = core::TopBarPopupKind::None;
     std::unordered_set<std::wstring> workerHiddenTrayIds_;
     AsyncMetricsSnapshot pendingSnapshot_{};

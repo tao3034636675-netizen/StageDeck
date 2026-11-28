@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -113,19 +114,20 @@ void SettingsWindow::show(const config::AppSettings& current, SettingsCallbacks 
     wc.lpfnWndProc = &SettingsWindow::wndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kSettingsWndClass;
     RegisterClassExW(&wc);
 
     const UINT sysDpi = GetDpiForSystem();
     dpiScale_ = std::max(1.0f, static_cast<float>(sysDpi) / 96.0f);
-    const int winW = static_cast<int>(std::lround(680.0f * dpiScale_));
-    const int winH = static_cast<int>(std::lround(600.0f * dpiScale_));
-
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    const int posX = wa.left + ((wa.right - wa.left) - winW) / 2;
-    const int posY = wa.top + ((wa.bottom - wa.top) - winH) / 2;
+    const int waW = std::max<int>(480, static_cast<int>(wa.right - wa.left));
+    const int waH = std::max<int>(420, static_cast<int>(wa.bottom - wa.top));
+    const int winW = std::min(static_cast<int>(std::lround(680.0f * dpiScale_)), std::max(480, waW - 16));
+    const int winH = std::min(static_cast<int>(std::lround(600.0f * dpiScale_)), std::max(420, waH - 16));
+    const int posX = std::max<int>(static_cast<int>(wa.left), static_cast<int>(wa.left) + (waW - winW) / 2);
+    const int posY = std::max<int>(static_cast<int>(wa.top), static_cast<int>(wa.top) + (waH - winH) / 2);
 
     hwnd_ = CreateWindowExW(
         0,
@@ -165,7 +167,9 @@ void SettingsWindow::syncExternalSettings(const config::AppSettings& current) {
 LRESULT CALLBACK SettingsWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        auto* self = reinterpret_cast<SettingsWindow*>(cs->lpCreateParams);
+        if (self) self->hwnd_ = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     auto* self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -208,20 +212,20 @@ void SettingsWindow::createControls() {
     }
 
     auto makeLbl = [&](int tab, int x, int y, int w, int h, const wchar_t* txt, bool bold = false) -> HWND {
-        HWND c = CreateWindowExW(0, L"STATIC", txt, WS_CHILD, x, y, w, h, hwnd_, nullptr, hInst, nullptr);
+        HWND c = CreateWindowExW(0, L"STATIC", txt, WS_CHILD | WS_CLIPSIBLINGS, x, y, w, h, hwnd_, nullptr, hInst, nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? fontBold_ : fontUi_), TRUE);
         tabCtrls_[tab].push_back(c);
         return c;
     };
     auto makeChk = [&](int tab, int id, int x, int y, int w, int h, const wchar_t* txt) -> HWND {
-        HWND c = CreateWindowExW(0, L"BUTTON", txt, WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
+        HWND c = CreateWindowExW(0, L"BUTTON", txt, WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX | WS_TABSTOP,
             x, y, w, h, hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), hInst, nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(fontUi_), TRUE);
         tabCtrls_[tab].push_back(c);
         return c;
     };
     auto makeCmb = [&](int tab, int id, int x, int y, int w, int h, const std::vector<const wchar_t*>& items) -> HWND {
-        HWND c = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        HWND c = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
             x, y, w, h + px(140), hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), hInst, nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(fontUi_), TRUE);
         for (const wchar_t* it : items) SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it));
@@ -230,7 +234,7 @@ void SettingsWindow::createControls() {
     };
     auto makeSliderRow = [&](int tab, int x, int y, const wchar_t* title, int minV, int maxV, HWND& outLbl) -> HWND {
         makeLbl(tab, x, y + px(4), px(185), px(22), title);
-        HWND s = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS | WS_TABSTOP,
+        HWND s = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_CLIPSIBLINGS | TBS_HORZ | TBS_NOTICKS | WS_TABSTOP,
             x + px(190), y, px(260), px(28), hwnd_, nullptr, hInst, nullptr);
         SendMessageW(s, TBM_SETRANGE, TRUE, MAKELONG(minV, maxV));
         tabCtrls_[tab].push_back(s);
@@ -314,7 +318,7 @@ void SettingsWindow::createControls() {
     tabCtrls_[2].push_back(edtExclude_);
     btnExAdd_ = CreateWindowExW(0, L"BUTTON", L"手动添加输入进程", WS_CHILD | WS_TABSTOP,
         cx0 + px(375), y + px(30), px(205), px(26), hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdBtnExAdd)), hInst, nullptr);
-    btnExPick_ = CreateWindowExW(0, L"BUTTON", L"添加当前前台进程", WS_CHILD | WS_TABSTOP,
+    btnExPick_ = CreateWindowExW(0, L"BUTTON", L"选择运行中的进程...", WS_CHILD | WS_TABSTOP,
         cx0 + px(375), y + px(60), px(205), px(26), hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdBtnExPick)), hInst, nullptr);
     btnExDel_ = CreateWindowExW(0, L"BUTTON", L"移除选中项", WS_CHILD | WS_TABSTOP,
         cx0 + px(375), y + px(90), px(205), px(26), hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdBtnExDel)), hInst, nullptr);
@@ -376,6 +380,20 @@ void SettingsWindow::createControls() {
         hwnd_, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdBtnClose)), hInst, nullptr);
     SendMessageW(btnApply_, WM_SETFONT, reinterpret_cast<WPARAM>(fontUi_), TRUE);
     SendMessageW(btnClose_, WM_SETFONT, reinterpret_cast<WPARAM>(fontUi_), TRUE);
+
+    // Ensure sibling controls stay above tabCtrl_ in child Z-order so the tab background never paints over them.
+    for (int t = 0; t < 5; ++t) {
+        for (HWND c : tabCtrls_[t]) {
+            if (!c) continue;
+            const LONG_PTR st = GetWindowLongPtrW(c, GWL_STYLE);
+            if ((st & WS_CLIPSIBLINGS) == 0) {
+                SetWindowLongPtrW(c, GWL_STYLE, st | WS_CLIPSIBLINGS);
+            }
+        }
+    }
+    if (tabCtrl_) {
+        SetWindowPos(tabCtrl_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 }
 
 void SettingsWindow::switchTab(int tabIndex) {
@@ -385,6 +403,12 @@ void SettingsWindow::switchTab(int tabIndex) {
         for (HWND c : tabCtrls_[t]) {
             if (c) ShowWindow(c, cmd);
         }
+    }
+    if (tabCtrl_) {
+        SetWindowPos(tabCtrl_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (hwnd_) {
+        InvalidateRect(hwnd_, nullptr, TRUE);
     }
 }
 
@@ -494,6 +518,8 @@ void SettingsWindow::populateFromSettings() {
     setChk(chkShowLunar_, settings_.topBarShowLunarCalendar);
     setChk(chkShowHoliday_, settings_.topBarShowHolidays);
     setChk(chkLockOrder_, settings_.lockTopBarIconOrder);
+    if (btnTbUp_) EnableWindow(btnTbUp_, !settings_.lockTopBarIconOrder);
+    if (btnTbDown_) EnableWindow(btnTbDown_, !settings_.lockTopBarIconOrder);
     refreshTopBarList();
 
     updateSliderReadouts();
@@ -543,8 +569,15 @@ void SettingsWindow::readBackAndNotify(bool applyImmediate) {
 
     const std::wstring th = readControlText(edtToggleHk_);
     const std::wstring rh = readControlText(edtRescueHk_);
-    if (!th.empty()) settings_.toggleHotkey = th;
-    if (!rh.empty()) settings_.rescueHotkey = rh;
+    unsigned int m1 = 0, v1 = 0, m2 = 0, v2 = 0;
+    const bool validTh = config::parseSettingsHotkey(th, m1, v1);
+    const bool validRh = config::parseSettingsHotkey(rh, m2, v2);
+    const std::wstring candToggle = validTh ? th : settings_.toggleHotkey;
+    const std::wstring candRescue = validRh ? rh : settings_.rescueHotkey;
+    if (!config::hotkeysConflict(candToggle, candRescue)) {
+        settings_.toggleHotkey = candToggle;
+        settings_.rescueHotkey = candRescue;
+    }
 
     settings_.topBarMode = static_cast<core::TopBarDisplayMode>(getCmb(cmbTopBarMode_));
     settings_.topBarReserveWorkArea = isChk(chkReserveWorkArea_);
@@ -552,6 +585,8 @@ void SettingsWindow::readBackAndNotify(bool applyImmediate) {
     settings_.topBarShowLunarCalendar = isChk(chkShowLunar_);
     settings_.topBarShowHolidays = isChk(chkShowHoliday_);
     settings_.lockTopBarIconOrder = isChk(chkLockOrder_);
+    if (btnTbUp_) EnableWindow(btnTbUp_, !settings_.lockTopBarIconOrder);
+    if (btnTbDown_) EnableWindow(btnTbDown_, !settings_.lockTopBarIconOrder);
 
     settings_.clampAll();
     updateSliderReadouts();
@@ -564,6 +599,7 @@ void SettingsWindow::readBackAndNotify(bool applyImmediate) {
 LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
+        hwnd_ = hwnd;
         createControls();
         populateFromSettings();
         switchTab(0);
@@ -607,7 +643,7 @@ LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const int code = HIWORD(wp);
 
         if (id == kIdBtnClose) {
-            DestroyWindow(hwnd);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
         if (id == kIdBtnApply) {
@@ -660,6 +696,15 @@ LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == kIdBtnExAdd || id == kIdBtnExPick || id == kIdBtnExDel) {
             if (id == kIdBtnExAdd) {
                 std::wstring p = readControlText(edtExclude_);
+                while (!p.empty() && (p.front() == L' ' || p.front() == L'\t' || p.front() == L'"' || p.front() == L'\'')) {
+                    p.erase(p.begin());
+                }
+                while (!p.empty() && (p.back() == L' ' || p.back() == L'\t' || p.back() == L'"' || p.back() == L'\'')) {
+                    p.pop_back();
+                }
+                if (p.find(L'\\') != std::wstring::npos || p.find(L'/') != std::wstring::npos) {
+                    p = std::filesystem::path(p).filename().wstring();
+                }
                 for (wchar_t& c : p) {
                     if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
                 }
@@ -673,18 +718,37 @@ LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             } else if (id == kIdBtnExPick) {
                 if (callbacks_.queryRunningProcesses) {
                     const auto procs = callbacks_.queryRunningProcesses();
-                    bool added = false;
+                    std::vector<std::wstring> candidates;
+                    candidates.reserve(procs.size());
                     for (const auto& p : procs) {
+                        if (p.empty()) continue;
                         if (std::find(settings_.excludedProcesses.begin(),
-                                settings_.excludedProcesses.end(), p) == settings_.excludedProcesses.end()) {
-                            settings_.excludedProcesses.push_back(p);
-                            added = true;
-                            break;
+                                settings_.excludedProcesses.end(), p) != settings_.excludedProcesses.end()) {
+                            continue;
                         }
+                        if (std::find(candidates.begin(), candidates.end(), p) != candidates.end()) {
+                            continue;
+                        }
+                        candidates.push_back(p);
+                        if (candidates.size() >= 30) break;
                     }
-                    if (added) {
-                        refreshExcludedList();
-                        readBackAndNotify(true);
+                    if (!candidates.empty()) {
+                        HMENU menu = CreatePopupMenu();
+                        if (menu) {
+                            for (size_t i = 0; i < candidates.size(); ++i) {
+                                AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(5100 + i), candidates[i].c_str());
+                            }
+                            RECT br{};
+                            GetWindowRect(btnExPick_, &br);
+                            const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
+                                menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, br.left, br.bottom, hwnd, nullptr));
+                            DestroyMenu(menu);
+                            if (cmd >= 5100 && static_cast<size_t>(cmd - 5100) < candidates.size()) {
+                                settings_.excludedProcesses.push_back(candidates[static_cast<size_t>(cmd - 5100)]);
+                                refreshExcludedList();
+                                readBackAndNotify(true);
+                            }
+                        }
                     }
                 }
             } else {
@@ -731,18 +795,32 @@ LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             readBackAndNotify(true);
         } else if (code == EN_CHANGE && (id == kIdEdtToggleHk || id == kIdEdtRescueHk)) {
             updateHotkeyConflictBanner();
+        } else if (code == EN_KILLFOCUS && (id == kIdEdtToggleHk || id == kIdEdtRescueHk)) {
+            readBackAndNotify(true);
         }
         return 0;
     }
 
-    case WM_CLOSE:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetBkMode(hdc, TRANSPARENT);
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+    }
+
+    case WM_CLOSE: {
         KillTimer(hwnd, kTimerSliderDebounce);
-        if (sliderDirty_) {
+        const std::wstring curTh = readControlText(edtToggleHk_);
+        const std::wstring curRh = readControlText(edtRescueHk_);
+        const bool hkEdited = (!curTh.empty() && curTh != settings_.toggleHotkey) ||
+            (!curRh.empty() && curRh != settings_.rescueHotkey);
+        if (sliderDirty_ || hkEdited) {
             sliderDirty_ = false;
             readBackAndNotify(true);
         }
         DestroyWindow(hwnd);
         return 0;
+    }
 
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

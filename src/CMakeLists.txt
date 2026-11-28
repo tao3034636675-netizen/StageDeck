@@ -68,6 +68,7 @@ target_link_libraries(StageDeckVisual PUBLIC
     shcore
     iphlpapi
     imm32
+    oleaut32
 )
 
 set(STAGEDECK_APP_SOURCES app/main.cpp app/StageDeckApp.cpp)

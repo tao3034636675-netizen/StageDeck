@@ -272,6 +272,8 @@ struct TopBarRenderer::Impl {
         int heightPx = 0;
         bool acrylicAttached = false;
         LiquidGlassSurface popGlass{};
+        LiquidGlassFrameParams lastGlassParams{};
+        bool hasLastGlassParams = false;
         PopupUiKey lastPopupUiKey{};
         bool popupUiValid = false;
         std::unordered_map<std::wstring, CachedBitmapEntry> trayBmpCache;
@@ -293,6 +295,7 @@ struct TopBarRenderer::Impl {
             barBrushes.reset();
             popupBrushes.reset();
             popupUiValid = false;
+            hasLastGlassParams = false;
             if (memDc) {
                 if (oldBm) SelectObject(memDc, oldBm);
                 DeleteDC(memDc);
@@ -721,9 +724,12 @@ struct TopBarRenderer::Impl {
         // 3. Right Apple System Icons & Clock
         const auto& m = ctrl.metrics();
         for (const auto& item : ctrl.rightItems()) {
-            paintCapsule(item.rect, ctrl.hoveredBarItem() == item.id,
-                item.active && item.id != core::TopBarHitId::StageDeckToggle &&
-                item.id != core::TopBarHitId::WifiMenu && item.id != core::TopBarHitId::BluetoothMenu);
+            const auto itemPop = core::TopBarController::popupKindForBarHit(item.id);
+            const bool popupOpenForItem = (itemPop != core::TopBarPopupKind::None && ctrl.openPopup() == itemPop);
+            const bool showActivePill = popupOpenForItem ||
+                (item.active && item.id != core::TopBarHitId::StageDeckToggle &&
+                 item.id != core::TopBarHitId::WifiMenu && item.id != core::TopBarHitId::BluetoothMenu);
+            paintCapsule(item.rect, ctrl.hoveredBarItem() == item.id, showActivePill);
             const float cx = (item.rect.left + item.rect.right) * 0.5f;
             const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
 
@@ -875,7 +881,11 @@ struct TopBarRenderer::Impl {
             }
         }
 
-        rt->EndDraw();
+        const HRESULT endHr = rt->EndDraw();
+        if (endHr == D2DERR_RECREATE_TARGET) {
+            brushes.reset();
+            trayBmpCache.clear();
+        }
     }
 
     void drawCapsuleSlider(
@@ -885,23 +895,24 @@ struct TopBarRenderer::Impl {
         const PopupBrushCache& brushes,
         const RectF& sliderScreenRect,
         float ox, float oy, float d,
-        int percent, bool isDisplay) {
+        int percent, bool isDisplay, bool enabled = true) {
         const RectF r = offsetRect(sliderScreenRect, ox, oy);
         const float radius = r.height() * 0.5f;
         if (brushes.sliderTrack) rt->FillRoundedRectangle(d2Rounded(r, radius), brushes.sliderTrack.Get());
         if (brushes.sliderBorder) rt->DrawRoundedRectangle(d2Rounded(r, radius), brushes.sliderBorder.Get(), 0.85f * d);
-        const float frac = std::clamp(static_cast<float>(percent) / 100.0f, 0.0f, 1.0f);
+        const float frac = enabled ? std::clamp(static_cast<float>(percent) / 100.0f, 0.0f, 1.0f) : 0.0f;
         const float minKnobW = r.height();
         const float fillW = minKnobW + std::max(0.0f, r.width() - minKnobW) * frac;
         const RectF fillRc{ r.left, r.top, std::min(r.right, r.left + fillW), r.bottom };
-        if (brushes.sliderFill) rt->FillRoundedRectangle(d2Rounded(fillRc, radius), brushes.sliderFill.Get());
-        if (brushes.sliderTopGlint && fillRc.width() > radius * 1.4f) {
+        ID2D1Brush* fillBr = enabled ? brushes.sliderFill.Get() : brushes.inactiveCircleB.Get();
+        if (fillBr) rt->FillRoundedRectangle(d2Rounded(fillRc, radius), fillBr);
+        if (enabled && brushes.sliderTopGlint && fillRc.width() > radius * 1.4f) {
             rt->DrawLine(
                 D2D1::Point2F(fillRc.left + radius * 0.65f, fillRc.top + 1.0f * d),
                 D2D1::Point2F(fillRc.right - radius * 0.65f, fillRc.top + 1.0f * d),
                 brushes.sliderTopGlint.Get(), 0.75f * d, strokeSt);
         }
-        if (brushes.sliderThumbShadow) {
+        if (enabled && brushes.sliderThumbShadow) {
             const float thumbCx = fillRc.right - radius;
             const float thumbCy = (r.top + r.bottom) * 0.5f;
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbCx, thumbCy), radius - 0.5f, radius - 0.5f), brushes.sliderThumbShadow.Get(), 0.8f * d);
@@ -909,11 +920,12 @@ struct TopBarRenderer::Impl {
 
         const float iconCx = r.left + radius;
         const float iconCy = (r.top + r.bottom) * 0.5f;
-        if (brushes.darkFg) {
+        ID2D1Brush* glyphBr = enabled ? brushes.darkFg.Get() : brushes.textSec.Get();
+        if (glyphBr) {
             if (isDisplay) {
-                drawSunIcon(strokeSt, rt, iconCx, iconCy, d * 0.85f, brushes.darkFg.Get());
+                drawSunIcon(strokeSt, rt, iconCx, iconCy, d * 0.85f, glyphBr);
             } else {
-                drawVolumeIcon(factory, strokeSt, rt, iconCx, iconCy, d * 0.82f, percent == 0, percent, brushes.darkFg.Get(), brushes.darkFg.Get());
+                drawVolumeIcon(factory, strokeSt, rt, iconCx, iconCy, d * 0.82f, percent == 0, percent, glyphBr, glyphBr);
             }
         }
     }
@@ -1030,11 +1042,19 @@ struct TopBarRenderer::Impl {
 
         struct ScopedRtDraw {
             ID2D1RenderTarget* target;
+            PopupBrushCache* brushes;
+            std::unordered_map<std::wstring, CachedBitmapEntry>* cache;
             bool own;
             ~ScopedRtDraw() {
-                if (own && target) target->EndDraw();
+                if (own && target) {
+                    const HRESULT hr = target->EndDraw();
+                    if (hr == D2DERR_RECREATE_TARGET) {
+                        if (brushes) brushes->reset();
+                        if (cache) cache->clear();
+                    }
+                }
             }
-        } scopedDraw{ rt, !glassBacked };
+        } scopedDraw{ rt, &brushes, &trayBmpCache, !glassBacked };
         if (!glassBacked) {
             rt->BeginDraw();
             rt->Clear(D2D1::ColorF(0, 0, 0, 0));
@@ -1111,7 +1131,9 @@ struct TopBarRenderer::Impl {
             const float cardRadSub = 15.0f * d;
 
             // Left 3-row connectivity Bento Liquid Glass sub-card
-            const RectF connBox{ cardRect.left + pad, cardRect.top + pad, cardRect.left + pad + colW, cardRect.top + pad + 108.0f * d };
+            const float connTop = (layout.rows.size() >= 1) ? (offsetRect(layout.rows[0].rect, ox, oy).top) : (cardRect.top + pad);
+            const float connBot = (layout.rows.size() >= 3) ? (offsetRect(layout.rows[2].rect, ox, oy).bottom) : (connTop + 108.0f * d);
+            const RectF connBox{ cardRect.left + pad, connTop, cardRect.left + pad + colW, connBot };
             drawGlassSquirclePanel(factory, strokeSt, rt, connBox, cardRadSub, darkTheme, glassBacked, d);
 
             for (size_t i = 0; i < layout.rows.size(); ++i) {
@@ -1179,9 +1201,10 @@ struct TopBarRenderer::Impl {
                 }
             }
 
-            // Display Card
-            const float dispTop = cardRect.top + pad + 108.0f * d + gap;
-            const RectF dispCard{ cardRect.left + pad, dispTop, cardRect.right - pad, dispTop + 54.0f * d };
+            // Display Card (use layout.displaySliderRect so vertical compaction stays aligned with hit-testing)
+            const float dispTop = layout.displaySliderRect.top + oy - 22.0f * d;
+            const float dispBot = layout.displaySliderRect.bottom + oy + 10.0f * d;
+            const RectF dispCard{ cardRect.left + pad, dispTop, cardRect.right - pad, dispBot };
             drawGlassSquirclePanel(factory, strokeSt, rt, dispCard, cardRadSub, darkTheme, glassBacked, d);
             wchar_t dispBuf[24]{};
             std::wstring_view dispRight;
@@ -1189,39 +1212,43 @@ struct TopBarRenderer::Impl {
                 const int n = std::swprintf(dispBuf, std::size(dispBuf), L"%d%%", layout.displaySliderPercent);
                 if (n > 0) dispRight = std::wstring_view(dispBuf, static_cast<size_t>(n));
             } else {
-                dispRight = ctrl.useDarkForeground() ? L"浅色壁纸自适应" : L"深色壁纸自适应";
+                dispRight = L"暂不支持调节";
             }
             drawTxt(L"显示器", texts.tileLabel.Get(),
-                D2D1::RectF(dispCard.left + 10.0f * d, dispCard.top + 3.0f * d, dispCard.right - 10.0f * d, dispCard.top + 20.0f * d), textPri);
+                D2D1::RectF(dispCard.left + 10.0f * d, dispCard.top + 3.0f * d, dispCard.right - 96.0f * d, dispCard.top + 20.0f * d), textPri);
             if (texts.microBadge) {
                 texts.microBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 drawTxt(dispRight, texts.microBadge.Get(),
-                    D2D1::RectF(dispCard.left + 10.0f * d, dispCard.top + 3.0f * d, dispCard.right - 10.0f * d, dispCard.top + 20.0f * d), textSec);
+                    D2D1::RectF(dispCard.left + 64.0f * d, dispCard.top + 3.0f * d, dispCard.right - 10.0f * d, dispCard.top + 20.0f * d), textSec);
                 texts.microBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             drawCapsuleSlider(factory, strokeSt, rt, brushes, layout.displaySliderRect, ox, oy, d,
-                layout.hasDisplaySlider ? layout.displaySliderPercent : 100, true);
+                layout.hasDisplaySlider ? layout.displaySliderPercent : 0, true, layout.hasDisplaySlider);
 
             // Sound Card
-            const float sndTop = dispCard.bottom + gap;
-            const RectF sndCard{ cardRect.left + pad, sndTop, cardRect.right - pad, sndTop + 54.0f * d };
+            const float sndTop = layout.volumeSliderRect.top + oy - 22.0f * d;
+            const float sndBot = layout.volumeSliderRect.bottom + oy + 10.0f * d;
+            const RectF sndCard{ cardRect.left + pad, sndTop, cardRect.right - pad, sndBot };
             drawGlassSquirclePanel(factory, strokeSt, rt, sndCard, cardRadSub, darkTheme, glassBacked, d);
             wchar_t sndBuf[24]{};
             const int sndLen = std::swprintf(sndBuf, std::size(sndBuf), L"%d%%", layout.volumeSliderPercent);
             drawTxt(L"声音", texts.tileLabel.Get(),
-                D2D1::RectF(sndCard.left + 10.0f * d, sndCard.top + 3.0f * d, sndCard.right - 10.0f * d, sndCard.top + 20.0f * d), textPri);
+                D2D1::RectF(sndCard.left + 10.0f * d, sndCard.top + 3.0f * d, sndCard.right - 56.0f * d, sndCard.top + 20.0f * d), textPri);
             if (texts.microBadge && sndLen > 0) {
                 texts.microBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 drawTxt(std::wstring_view(sndBuf, static_cast<size_t>(sndLen)), texts.microBadge.Get(),
-                    D2D1::RectF(sndCard.left + 10.0f * d, sndCard.top + 3.0f * d, sndCard.right - 10.0f * d, sndCard.top + 20.0f * d), textSec);
+                    D2D1::RectF(sndCard.left + 56.0f * d, sndCard.top + 3.0f * d, sndCard.right - 10.0f * d, sndCard.top + 20.0f * d), textSec);
                 texts.microBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             drawCapsuleSlider(factory, strokeSt, rt, brushes, layout.volumeSliderRect, ox, oy, d,
-                layout.volumeSliderPercent, false);
+                layout.volumeSliderPercent, false, true);
 
             // Media Mini Card
             const float medTop = sndCard.bottom + gap;
-            const RectF medCard{ cardRect.left + pad, medTop, cardRect.right - pad, medTop + 44.0f * d };
+            const float medBot = (layout.rows.size() > 5)
+                ? (offsetRect(layout.rows[5].rect, ox, oy).top - gap)
+                : (medTop + 44.0f * d);
+            const RectF medCard{ cardRect.left + pad, medTop, cardRect.right - pad, std::max(medTop + 32.0f * d, medBot) };
             drawGlassSquirclePanel(factory, strokeSt, rt, medCard, cardRadSub, darkTheme, glassBacked, d);
             const std::wstring_view mediaLbl = ctrl.metrics().mediaPlaying ? L"正在播放媒体" : L"媒体播放控制";
             drawTxt(mediaLbl, texts.tileLabel.Get(),
@@ -1255,12 +1282,17 @@ struct TopBarRenderer::Impl {
                 titleLeft += iconSz + 6.0f * d;
             }
         }
-        drawTxt(layout.title, texts.popupHeader.Get(),
-            D2D1::RectF(titleLeft, cardRect.top + 2.0f * d, cardRect.right - padX, cardRect.top + headerH), textPri);
+        float titleRight = cardRect.right - padX;
         if (!layout.subtitle.empty()) {
+            float estSubW = 0.0f;
+            for (wchar_t wc : layout.subtitle) estSubW += (wc > 0x7F) ? 11.2f : 6.8f;
+            const float subReserve = std::min((cardRect.right - titleLeft - padX) * 0.56f, std::max(44.0f * d, estSubW * d + 6.0f * d));
+            titleRight = std::max(titleLeft + 44.0f * d, cardRect.right - padX - subReserve - 6.0f * d);
             drawTxt(layout.subtitle, texts.popupSub.Get(),
-                D2D1::RectF(cardRect.left + padX, cardRect.top + 2.0f * d, cardRect.right - padX, cardRect.top + headerH), accentBlue);
+                D2D1::RectF(titleRight + 4.0f * d, cardRect.top + 2.0f * d, cardRect.right - padX, cardRect.top + headerH), accentBlue);
         }
+        drawTxt(layout.title, texts.popupHeader.Get(),
+            D2D1::RectF(titleLeft, cardRect.top + 2.0f * d, titleRight, cardRect.top + headerH), textPri);
 
         if (layout.kind == core::TopBarPopupKind::VolumeMenu && layout.volumeSliderRect.width() > 8.0f) {
             drawCapsuleSlider(factory, strokeSt, rt, brushes, layout.volumeSliderRect, ox, oy, d,
@@ -1311,12 +1343,17 @@ struct TopBarRenderer::Impl {
             ID2D1Brush* labelBrush = onAccent ? whiteB : (row.interactive ? textPri : textSec);
             ID2D1Brush* rightBrush = onAccent ? whiteB : textSec;
 
-            drawTxt(row.label, texts.popupRow.Get(),
-                D2D1::RectF(localRect.left + 10.0f * d, localRect.top, localRect.right - 10.0f * d, localRect.bottom), labelBrush);
+            float labelRight = localRect.right - 10.0f * d;
             if (!row.rightText.empty()) {
+                float estRightW = 0.0f;
+                for (wchar_t wc : row.rightText) estRightW += (wc > 0x7F) ? 11.2f : 6.8f;
+                const float rightReserve = std::min((localRect.width() - 20.0f * d) * 0.48f, std::max(36.0f * d, estRightW * d + 8.0f * d));
+                labelRight = std::max(localRect.left + 44.0f * d, localRect.right - 10.0f * d - rightReserve - 6.0f * d);
                 drawTxt(row.rightText, texts.popupSub.Get(),
-                    D2D1::RectF(localRect.left + 10.0f * d, localRect.top, localRect.right - 10.0f * d, localRect.bottom), rightBrush);
+                    D2D1::RectF(labelRight + 4.0f * d, localRect.top, localRect.right - 10.0f * d, localRect.bottom), rightBrush);
             }
+            drawTxt(row.label, texts.popupRow.Get(),
+                D2D1::RectF(localRect.left + 10.0f * d, localRect.top, labelRight, localRect.bottom), labelBrush);
         }
 
         if (layout.kind == core::TopBarPopupKind::Calendar && !layout.calendarCells.empty()) {
@@ -1440,6 +1477,7 @@ bool TopBarRenderer::attachWindowSurface(HWND hwnd, int widthPx, int heightPx, b
 
     surf.popupBrushes.reset();
     surf.trayBmpCache.clear();
+    surf.hasLastGlassParams = false;
     surf.popGlass.shutdown();
     if (!surf.popGlass.init(hwnd) || !surf.popGlass.hasGpuPipeline()) {
         surf.popGlass.shutdown();
@@ -1513,7 +1551,6 @@ void TopBarRenderer::capturePopupBackdrop(
     if (it == impl_->surfaces.end() || !it->second.acrylicAttached) return;
     const int w = std::max(1, widthPx);
     const int h = std::max(1, heightPx);
-    it->second.popGlass.ensureSwapChainSize(w, h);
     it->second.popGlass.captureScreenRectAsBg(screenX, screenY, w, h, forceSyntheticIfBlack);
 }
 
@@ -1521,6 +1558,35 @@ bool TopBarRenderer::hasPopupBackdropForSize(HWND popupHwnd, int widthPx, int he
     auto it = impl_->surfaces.find(popupHwnd);
     if (it == impl_->surfaces.end() || !it->second.acrylicAttached) return false;
     return it->second.popGlass.hasCapturedBgForSize(std::max(1, widthPx), std::max(1, heightPx));
+}
+
+void TopBarRenderer::setPopupLiveBackdrop(
+    HWND popupHwnd,
+    bool active,
+    HWND notifyHwnd,
+    UINT notifyMsg,
+    int screenX,
+    int screenY,
+    int widthPx,
+    int heightPx) {
+    auto it = impl_->surfaces.find(popupHwnd);
+    if (it == impl_->surfaces.end() || !it->second.acrylicAttached) return;
+    it->second.popGlass.setLiveBackdropActive(
+        active, notifyHwnd, notifyMsg, screenX, screenY, std::max(1, widthPx), std::max(1, heightPx));
+}
+
+bool TopBarRenderer::refreshPopupLiveBackdrop(HWND popupHwnd, bool presentNow) {
+    auto it = impl_->surfaces.find(popupHwnd);
+    if (it == impl_->surfaces.end() || !it->second.acrylicAttached || !it->second.popGlass.isGpuActive()) {
+        return false;
+    }
+    if (!it->second.popGlass.consumeLiveBackdropFrame()) {
+        return false;
+    }
+    if (!presentNow || !it->second.hasLastGlassParams) {
+        return true;
+    }
+    return it->second.popGlass.render(it->second.lastGlassParams, nullptr, false);
 }
 
 bool TopBarRenderer::renderBar(
@@ -1704,6 +1770,8 @@ bool TopBarRenderer::renderPopupGlass(
         params.cursorLocalY = cursorLocalY;
         params.cursorGlintAlpha = cursorGlintAlpha;
         params.dpiScale = d;
+        surf.lastGlassParams = params;
+        surf.hasLastGlassParams = true;
         return surf.popGlass.render(params, outPixels, snapSettled);
     }
 

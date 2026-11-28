@@ -289,7 +289,7 @@ InstallReport InstallerService::install(const InstallPaths& paths) {
         "powershell -NoProfile -ExecutionPolicy Bypass -Command ^\r\n"
         "  \"$instDir = $env:SD_DIR.TrimEnd('\\'); \" ^\r\n"
         "  \"$exe = Join-Path $instDir 'StageDeck.exe'; \" ^\r\n"
-        "  \"if (Test-Path $exe) { $p = Start-Process $exe -ArgumentList '--rescue' -Wait -PassThru -WindowStyle Hidden; if ($p.ExitCode -eq 21) { Write-Host '仍有窗口尚未恢复，已中止卸载以避免窗口丢失。'; exit 1 } }; \" ^\r\n"
+        "  \"if (Test-Path $exe) { $p = Start-Process $exe -ArgumentList '--rescue' -Wait -PassThru -WindowStyle Hidden; if ($p.ExitCode -eq 21) { Write-Host '仍有窗口尚未恢复，已中止卸载以避免窗口丢失。'; Read-Host '按回车退出'; exit 1 } }; \" ^\r\n"
         "  \"Get-Process -Name 'StageDeck' -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }; \" ^\r\n"
         "  \"Start-Sleep -Milliseconds 600; \" ^\r\n"
         "  \"Get-Process -Name 'StageDeck*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \" ^\r\n"

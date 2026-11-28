@@ -1,4 +1,5 @@
 #include "visual/StripRenderer.h"
+#include "visual/LiquidGlassSurface.h"
 
 #include <d3d10_1.h>
 #include <d3dcompiler.h>
@@ -58,27 +59,29 @@ float roundedDistance(float2 local, float2 boxSize, float r) {
     float2 q = abs(local - boxSize * 0.5) - boxSize * 0.5 + r;
     return min(max(q.x, q.y), 0) + length(max(q, 0)) - r;
 }
-float sampleMaskA(float2 sUv) {
+float sampleMaskA(float2 sUv, float2 uvDx, float2 uvDy) {
     float inBox = step(0.0, sUv.x) * step(sUv.x, 1.0) * step(0.0, sUv.y) * step(sUv.y, 1.0);
-    return image.Sample(imageSampler, saturate(sUv)).a * inBox;
+    return image.SampleGrad(imageSampler, saturate(sUv), uvDx, uvDy).a * inBox;
 }
 float4 PSMain(Vertex v) : SV_TARGET {
     float2 uv = v.local / size;
+    float2 uvDx = ddx(uv);
+    float2 uvDy = ddy(uv);
     float4 color = float4(0.10, 0.11, 0.13, 1) * solidAlpha;
     float4 tex = float4(0, 0, 0, 0);
     if (hasTexture > 0.5) {
-        tex = image.Sample(imageSampler, uv);
+        tex = image.SampleGrad(imageSampler, uv, uvDx, uvDy);
         if (blurAmount > 0.01) {
             float2 off = float2(blurAmount * 0.0045, blurAmount * 0.0068);
             float4 acc = tex * 0.24;
-            acc += image.Sample(imageSampler, uv + float2(-off.x, 0.0)) * 0.12;
-            acc += image.Sample(imageSampler, uv + float2( off.x, 0.0)) * 0.12;
-            acc += image.Sample(imageSampler, uv + float2(0.0, -off.y)) * 0.12;
-            acc += image.Sample(imageSampler, uv + float2(0.0,  off.y)) * 0.12;
-            acc += image.Sample(imageSampler, uv + float2(-off.x, -off.y)) * 0.07;
-            acc += image.Sample(imageSampler, uv + float2( off.x, -off.y)) * 0.07;
-            acc += image.Sample(imageSampler, uv + float2(-off.x,  off.y)) * 0.07;
-            acc += image.Sample(imageSampler, uv + float2( off.x,  off.y)) * 0.07;
+            acc += image.SampleGrad(imageSampler, uv + float2(-off.x, 0.0), uvDx, uvDy) * 0.12;
+            acc += image.SampleGrad(imageSampler, uv + float2( off.x, 0.0), uvDx, uvDy) * 0.12;
+            acc += image.SampleGrad(imageSampler, uv + float2(0.0, -off.y), uvDx, uvDy) * 0.12;
+            acc += image.SampleGrad(imageSampler, uv + float2(0.0,  off.y), uvDx, uvDy) * 0.12;
+            acc += image.SampleGrad(imageSampler, uv + float2(-off.x, -off.y), uvDx, uvDy) * 0.07;
+            acc += image.SampleGrad(imageSampler, uv + float2( off.x, -off.y), uvDx, uvDy) * 0.07;
+            acc += image.SampleGrad(imageSampler, uv + float2(-off.x,  off.y), uvDx, uvDy) * 0.07;
+            acc += image.SampleGrad(imageSampler, uv + float2( off.x,  off.y), uvDx, uvDy) * 0.07;
             tex = acc;
         }
         tex.rgb = min(tex.rgb, tex.a.xxx);
@@ -92,11 +95,11 @@ float4 PSMain(Vertex v) : SV_TARGET {
         if (shadowAlpha > 0.001 && color.a < 0.999) {
             float2 sc = (v.local - float2(0, shadowOffset)) / size;
             float2 radUv = max(float2(shadowSpread / max(size.x, 1.0), shadowSpread / max(size.y, 1.0)), float2(0.015, 0.015)) * 0.65;
-            float sA = sampleMaskA(sc) * 0.36
-                + sampleMaskA(sc + float2(-radUv.x, -radUv.y)) * 0.16
-                + sampleMaskA(sc + float2( radUv.x, -radUv.y)) * 0.16
-                + sampleMaskA(sc + float2(-radUv.x,  radUv.y)) * 0.16
-                + sampleMaskA(sc + float2( radUv.x,  radUv.y)) * 0.16;
+            float sA = sampleMaskA(sc, uvDx, uvDy) * 0.36
+                + sampleMaskA(sc + float2(-radUv.x, -radUv.y), uvDx, uvDy) * 0.16
+                + sampleMaskA(sc + float2( radUv.x, -radUv.y), uvDx, uvDy) * 0.16
+                + sampleMaskA(sc + float2(-radUv.x,  radUv.y), uvDx, uvDy) * 0.16
+                + sampleMaskA(sc + float2( radUv.x,  radUv.y), uvDx, uvDy) * 0.16;
             shadow = saturate(sA) * shadowAlpha;
         }
     } else {
@@ -208,6 +211,7 @@ bool getCompiledStripShaders(ComPtr<ID3DBlob>& vertexCode, ComPtr<ID3DBlob>& pix
 } // namespace
 
 struct StripRenderer::Impl {
+    std::shared_ptr<void> sharedGpuKeepAlive;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGISwapChain1> swapChain;
@@ -366,16 +370,23 @@ bool StripRenderer::initialize(HWND overlay) {
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
     state.qpcFreqMs = (freq.QuadPart > 0) ? (static_cast<double>(freq.QuadPart) / 1000.0) : 1.0;
-    constexpr D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
-    HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
-        &state.device, nullptr, &state.context);
-    if (FAILED(result)) {
-        result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+    LiquidGlassSurface::SharedD3D11Handle sharedGpu{};
+    if (LiquidGlassSurface::acquireSharedD3D11(sharedGpu) && sharedGpu.device && sharedGpu.context) {
+        state.sharedGpuKeepAlive = std::move(sharedGpu.keepAlive);
+        state.device = std::move(sharedGpu.device);
+        state.context = std::move(sharedGpu.context);
+    } else {
+        constexpr D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
+        HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
             &state.device, nullptr, &state.context);
+        if (FAILED(result)) {
+            result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
+                &state.device, nullptr, &state.context);
+        }
+        if (FAILED(result)) return false;
     }
-    if (FAILED(result)) return false;
     ComPtr<ID3D10Multithread> multithread;
     if (FAILED(state.device.As(&multithread))) return false;
     multithread->SetMultithreadProtected(TRUE);

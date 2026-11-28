@@ -630,6 +630,19 @@ const WindowJournalEntry* WindowMover::findHidden(HWND hwnd) const noexcept {
     return (it != hidden_.end()) ? &it->second : nullptr;
 }
 
+bool WindowMover::updateHiddenOriginalRect(HWND hwnd, const RectPx& newOrigRect) {
+    auto it = hidden_.find(hwnd);
+    if (it == hidden_.end() || newOrigRect.width() <= 0 || newOrigRect.height() <= 0) return false;
+    it->second.origRect = newOrigRect;
+    if (it->second.placement.showCmd != SW_SHOWMAXIMIZED) {
+        it->second.placement.rcNormalPosition = newOrigRect;
+    }
+    if (journal_) {
+        journal_->upsert(it->second);
+    }
+    return true;
+}
+
 std::vector<WindowJournalEntry> WindowMover::activeEntries() const {
     std::vector<WindowJournalEntry> out;
     out.reserve(hidden_.size());

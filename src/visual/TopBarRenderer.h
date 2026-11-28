@@ -41,6 +41,16 @@ public:
         int heightPx,
         bool forceSyntheticIfBlack = false);
     bool hasPopupBackdropForSize(HWND popupHwnd, int widthPx, int heightPx) const noexcept;
+    void setPopupLiveBackdrop(
+        HWND popupHwnd,
+        bool active,
+        HWND notifyHwnd,
+        UINT notifyMsg,
+        int screenX,
+        int screenY,
+        int widthPx,
+        int heightPx);
+    bool refreshPopupLiveBackdrop(HWND popupHwnd, bool presentNow = true);
 
     bool renderBar(
         HWND barHwnd,

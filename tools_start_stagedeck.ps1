@@ -39,4 +39,4 @@ $args2 = @('--strip', '--enable-hide') + ($procAllow | ForEach-Object { '--allow
 Start-Process $exe -ArgumentList $args2 -WorkingDirectory (Split-Path $exe)
 Write-Host "已启动，接管：$($displayNames -join '、')"
 Write-Host '鼠标贴边调出卡片列；托盘右键或顶部控制中心可打开完整设置；Ctrl+Alt+Shift+R 一键救援。'
-Start-Sleep 3
+Start-Sleep -Milliseconds 900

@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
     add_compile_options(
-        /W4 /utf-8 /permissive- /Zc:__cplusplus
+        /W4 /EHsc /utf-8 /permissive- /Zc:__cplusplus
         "$<$<CONFIG:Release>:/O2;/Ob2;/Oi;/Gw;/Gy;/GF;/Zc:inline>"
     )
     add_link_options("$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")

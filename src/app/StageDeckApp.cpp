@@ -251,12 +251,18 @@ constexpr bool shellChangesAllowed() noexcept {
 #endif
 }
 
-HWND findDesktopIconsListView() {
+HWND findDesktopIconsListView(bool invalidateCache = false) {
     static HWND s_cachedLv = nullptr;
+    if (invalidateCache) s_cachedLv = nullptr;
     if (s_cachedLv && IsWindow(s_cachedLv)) {
         wchar_t cls[32]{};
+        wchar_t parentCls[32]{};
+        HWND parent = GetParent(s_cachedLv);
         if (GetClassNameW(s_cachedLv, cls, static_cast<int>(std::size(cls))) > 0 &&
-            wcscmp(cls, L"SysListView32") == 0) {
+            wcscmp(cls, L"SysListView32") == 0 &&
+            parent && IsWindow(parent) &&
+            GetClassNameW(parent, parentCls, static_cast<int>(std::size(parentCls))) > 0 &&
+            wcscmp(parentCls, L"SHELLDLL_DefView") == 0) {
             return s_cachedLv;
         }
         s_cachedLv = nullptr;
@@ -274,6 +280,83 @@ HWND findDesktopIconsListView() {
     }
     s_cachedLv = defView ? FindWindowExW(defView, nullptr, L"SysListView32", nullptr) : nullptr;
     return s_cachedLv;
+}
+
+HWND resolveEffectiveActivationTarget(HWND owner) {
+    if (!owner || !IsWindow(owner)) return owner;
+    HWND popup = GetLastActivePopup(owner);
+    if (popup && popup != owner && IsWindow(popup) && IsWindowVisible(popup) &&
+        IsWindowEnabled(popup) && isSameOrOwnedBy(popup, owner)) {
+        return popup;
+    }
+    return owner;
+}
+
+bool isResizeHitTest(LRESULT ht) noexcept {
+    switch (ht) {
+    case HTLEFT:
+    case HTRIGHT:
+    case HTTOP:
+    case HTBOTTOM:
+    case HTTOPLEFT:
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+    case HTBOTTOMRIGHT:
+    case HTBORDER:
+    case HTGROWBOX:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool hasVisibleUnmanagedAppWindowOnMonitor(
+    HMONITOR targetMon,
+    DWORD selfPid,
+    const win::WindowMover& mover) {
+    struct Ctx {
+        HMONITOR targetMon;
+        DWORD selfPid;
+        const win::WindowMover* mover;
+        bool found = false;
+    } ctx{ targetMon, selfPid, &mover, false };
+
+    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (c->found) return FALSE;
+        if (!IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hw, &pid);
+        if (pid == 0 || pid == c->selfPid) return TRUE;
+        if (c->mover->isHidden(hw)) return TRUE;
+        const LONG_PTR exStyle = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return TRUE;
+        if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return TRUE;
+        if ((exStyle & WS_EX_LAYERED) != 0) {
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (GetLayeredWindowAttributes(hw, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) != 0 && alpha < 16) {
+                return TRUE;
+            }
+        }
+        BOOL cloaked = FALSE;
+        if (SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+        wchar_t cls[96]{};
+        if (GetClassNameW(hw, cls, static_cast<int>(std::size(cls))) > 0) {
+            if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+                wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+                wcscmp(cls, L"ApplicationFrameWindow") == 0 && FindWindowExW(hw, nullptr, L"Windows.UI.Core.CoreWindow", nullptr) == nullptr) {
+                return TRUE;
+            }
+        }
+        RECT rc{};
+        if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 120) return TRUE;
+        if (c->targetMon && MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST) != c->targetMon) return TRUE;
+        c->found = true;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
 }
 
 } // namespace
@@ -587,6 +670,15 @@ void StageDeckApp::stepWatchdog() {
         } else if (isSignaled(watchdogReadyEvent_)) {
             phase_ = WatchdogPhase::Ready;
             SD_LOG_INFO("app", "Watchdog is ready");
+            if (resumeHideAfterWatchdogReady_) {
+                resumeHideAfterWatchdogReady_ = false;
+                if (started_ && !shuttingDown_ && !stagingPaused()) {
+                    hideWindows(hideAllMode());
+                    syncStripDesktopContext();
+                    applyDesktopIconsVisibility();
+                    if (topBarOverlay_) topBarOverlay_->refreshNow();
+                }
+            }
         } else if (GetTickCount64() >= phaseDeadline_) {
             // A slow child could still take the mutex later and confuse the next attempt.
             terminateWatchdogChild();
@@ -881,7 +973,10 @@ void StageDeckApp::restoreOne(HWND hw) {
 void StageDeckApp::onRescueTriggered(win::RescueTriggerSource src) {
     clearPendingHandoff();
     cancelActiveFlight("rescue", 2);
-    if (!opts_.dryRun) userPaused_ = true;
+    if (!opts_.dryRun) {
+        userPaused_ = true;
+        settings_.enableStaging = false;
+    }
     if (busy_ > 0) {
         PostMessageW(hwnd_, kMsgDeferredRescue, static_cast<WPARAM>(src), 0);
         return;
@@ -895,7 +990,10 @@ void StageDeckApp::onRescueTriggered(win::RescueTriggerSource src) {
         req.mover = &mover_;
         req.dryRun = opts_.dryRun;
         req.onDisableStaging = [this]() {
-            if (!opts_.dryRun) userPaused_ = true;
+            if (!opts_.dryRun) {
+                userPaused_ = true;
+                settings_.enableStaging = false;
+            }
         };
         rep = win::executeRescue(req);
     }
@@ -906,6 +1004,7 @@ void StageDeckApp::onRescueTriggered(win::RescueTriggerSource src) {
     }
     mover_.restoreSnapAfterDrag();
     applyDesktopIconsVisibility(true);
+    syncStripDesktopContext();
     const bool failed = rep.exitCode() == kExitRestoreFailed;
     lastRestoreFailed_ = failed ? std::max(1, rep.stillHidden) : 0;
     refreshStowedMarks();
@@ -1022,16 +1121,20 @@ void StageDeckApp::toggleStaging() {
     if (busy_ > 0) return;
     if (!stagingPaused()) {
         userPaused_ = true;
+        settings_.enableStaging = false;
+        resumeHideAfterWatchdogReady_ = false;
         mover_.restoreSnapAfterDrag();
         restoreEverything("paused by user");
         applyDesktopIconsVisibility(true);
-        syncDesktopDrawerVisibility();
+        syncStripDesktopContext();
         if (topBarOverlay_) topBarOverlay_->refreshNow();
         return;
     }
     userPaused_ = false;
+    settings_.enableStaging = true;
     if (phase_ == WatchdogPhase::Unavailable) {
         respawnTimes_.clear();
+        resumeHideAfterWatchdogReady_ = true;
         startWatchdog();
         if (topBarOverlay_) topBarOverlay_->refreshNow();
         return;
@@ -1113,6 +1216,11 @@ int StageDeckApp::hideWindows(bool everything) {
 
 void StageDeckApp::syncStrip() {
     stripOverlay_->syncFromModel(model_);
+    const int visCap = stripOverlay_->controller().slotGeometry().visibleCount;
+    if (visCap > 0) {
+        model_.setMaxVisibleCards(visCap);
+    }
+    model_.setScrollIndex(stripOverlay_->controller().targetScroll());
     for (auto& host : secondaryHosts_) {
         if (host && host->stripOverlay) {
             host->stripOverlay->syncFromModel(model_);
@@ -1151,10 +1259,15 @@ bool StageDeckApp::registerPendingHandoff(HWND target, uint64_t transaction) {
         nullptr, pendingForegroundProc, 0, 0, WINEVENT_OUTOFCONTEXT);
     if (!pendingForegroundHook_) return false;
     g_pendingObserver = this;
-    if (!pendingHandoff_.begin(*hiddenEntry, transaction, handoffNow(), handoffFrequency(), GetTickCount())) {
+    const auto fcfg = flightController_.config();
+    const float clampedSpeed = std::clamp(fcfg.speedMultiplier, 0.25f, 3.0f);
+    const double effLaunchMs = static_cast<double>(fcfg.launchSpec.durationMs) / static_cast<double>(clampedSpeed);
+    const double timeoutSec = std::max(1.0, (effLaunchMs + 600.0) / 1000.0);
+    if (!pendingHandoff_.begin(*hiddenEntry, transaction, handoffNow(), handoffFrequency(), GetTickCount(), timeoutSec)) {
         clearPendingHandoff();
         return false;
     }
+    lastIdentityCheckQpc_ = handoffNow();
     lastHandoffEnd_ = HandoffEnd::None;
     SD_LOG_INFO("handoff", "Registered hwnd=0x%llX transaction=%llu deadlineQpc=%lld",
         static_cast<unsigned long long>(hiddenEntry->hwnd), static_cast<unsigned long long>(transaction),
@@ -1170,10 +1283,12 @@ bool StageDeckApp::beginPendingHandoff(HWND target, uint64_t transaction) {
         endPendingHandoff(HandoffEnd::ExternalForeground);
         return false;
     }
+    const HWND activateTarget = resolveEffectiveActivationTarget(target);
     SetLastError(0);
-    const BOOL requested = SetForegroundWindow(target);
+    const BOOL requested = SetForegroundWindow(activateTarget);
     const DWORD lastErr = GetLastError();
     const HWND foreground = GetForegroundWindow();
+    const HWND normForeground = (foreground && isSameOrOwnedBy(foreground, target)) ? target : foreground;
     const int64_t confirmQpc = handoffNow();
     SD_LOG_INFO("handoff",
         "SetForegroundWindow transaction=%llu target=0x%llX requested=%d err=%lu fgBefore=0x%llX fgAfter=0x%llX",
@@ -1184,8 +1299,14 @@ bool StageDeckApp::beginPendingHandoff(HWND target, uint64_t transaction) {
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fgBefore)),
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(foreground)));
     if (!pendingHandoff_.confirm(requested != FALSE,
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(foreground)), confirmQpc,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(normForeground)), confirmQpc,
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fgBefore)))) {
+        if (!requested && normForeground != target) {
+            // Focus was refused before target ever gained foreground: clear without popping a stowed window on screen.
+            clearPendingHandoff();
+            lastHandoffEnd_ = HandoffEnd::Error;
+            return false;
+        }
         endPendingHandoff(HandoffEnd::Error);
         return false;
     }
@@ -1209,6 +1330,7 @@ void StageDeckApp::clearPendingHandoff() {
     if (g_pendingObserver == this) g_pendingObserver = nullptr;
     pendingForegroundCount_ = 0;
     pendingForegroundOverflow_ = false;
+    lastIdentityCheckQpc_ = 0;
 #ifdef STAGEDECK_TEST_HOOKS
     testPendingIdentityMismatch_ = false;
 #endif
@@ -1233,12 +1355,24 @@ void StageDeckApp::servicePendingHandoff() {
         endPendingHandoff(HandoffEnd::Cancelled);
         return;
     }
-    if (pendingHandoff_.expired(handoffNow())) {
+    const int64_t nowQpc = handoffNow();
+    if (pendingHandoff_.expired(nowQpc)) {
         endPendingHandoff(HandoffEnd::Timeout);
         return;
     }
     const auto* target = pendingHandoff_.target();
-    bool sameIdentity = win::safe::checkIdentity(*target) == win::safe::IdentityCheck::Same;
+    const HWND targetHw = toHwnd(target->hwnd);
+    const int64_t idInterval = std::max<int64_t>(1, handoffFrequency() / 120);
+    bool checkIdNow = !IsWindow(targetHw) || lastIdentityCheckQpc_ == 0 ||
+        (nowQpc - lastIdentityCheckQpc_) >= idInterval || pendingForegroundCount_ > 0;
+#ifdef STAGEDECK_TEST_HOOKS
+    if (testPendingIdentityMismatch_) checkIdNow = true;
+#endif
+    bool sameIdentity = true;
+    if (checkIdNow) {
+        lastIdentityCheckQpc_ = nowQpc;
+        sameIdentity = win::safe::checkIdentity(*target) == win::safe::IdentityCheck::Same;
+    }
 #ifdef STAGEDECK_TEST_HOOKS
     sameIdentity = sameIdentity && !testPendingIdentityMismatch_;
 #endif
@@ -1259,9 +1393,10 @@ void StageDeckApp::servicePendingHandoff() {
     for (size_t i = 0; i < count; ++i) {
         const auto& event = pendingForegroundEvents_[i];
         const bool wasAwaiting = pendingHandoff_.awaitingConfirm();
+        const HWND normEvHw = (event.hwnd && isSameOrOwnedBy(event.hwnd, targetHw)) ? targetHw : event.hwnd;
         if (event.transaction != pendingHandoff_.transaction() ||
-            !pendingHandoff_.observe(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(event.hwnd)),
-                event.eventTick, handoffNow())) {
+            !pendingHandoff_.observe(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(normEvHw)),
+                event.eventTick, nowQpc)) {
             SD_LOG_INFO("handoff", "ExternalForeground reason=observe evHwnd=0x%llX evTick=%lu evTx=%llu curTx=%llu fg=0x%llX observed=%d",
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(event.hwnd)),
                 static_cast<unsigned long>(event.eventTick),
@@ -1279,8 +1414,9 @@ void StageDeckApp::servicePendingHandoff() {
         }
     }
     const HWND fgNow = GetForegroundWindow();
+    const HWND normFgNow = (fgNow && isSameOrOwnedBy(fgNow, targetHw)) ? targetHw : fgNow;
     if (pendingHandoff_.awaitingConfirm()) {
-        if (!pendingHandoff_.confirm(true, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fgNow)), handoffNow())) {
+        if (!pendingHandoff_.confirm(true, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(normFgNow)), nowQpc)) {
             SD_LOG_INFO("handoff", "ExternalForeground reason=await_mismatch tx=%llu target=0x%llX fg=0x%llX fgBefore=0x%llX",
                 static_cast<unsigned long long>(pendingHandoff_.transaction()),
                 static_cast<unsigned long long>(target->hwnd),
@@ -1294,7 +1430,7 @@ void StageDeckApp::servicePendingHandoff() {
                 static_cast<unsigned long long>(pendingHandoff_.transaction()),
                 static_cast<long long>(handoffNow()));
         }
-    } else if (pendingHandoff_.confirmed() && fgNow != toHwnd(target->hwnd)) {
+    } else if (pendingHandoff_.confirmed() && normFgNow != targetHw) {
         SD_LOG_INFO("handoff", "ExternalForeground reason=fg_mismatch tx=%llu target=0x%llX fg=0x%llX observed=%d",
             static_cast<unsigned long long>(pendingHandoff_.transaction()),
             static_cast<unsigned long long>(target->hwnd),
@@ -1308,6 +1444,8 @@ bool StageDeckApp::deferPendingForeground(HWND target) {
     servicePendingHandoff();
     const auto* entry = pendingHandoff_.target();
     if (!entry) return false;
+    const HWND entryHw = toHwnd(entry->hwnd);
+    const HWND normTarget = (target && isSameOrOwnedBy(target, entryHw)) ? entryHw : target;
     // Identity was verified inside servicePendingHandoff() when busy_ == 0; re-check only if busy_ skipped it.
     bool sameIdentity = true;
     if (busy_ > 0) {
@@ -1316,10 +1454,10 @@ bool StageDeckApp::deferPendingForeground(HWND target) {
 #ifdef STAGEDECK_TEST_HOOKS
     sameIdentity = sameIdentity && !testPendingIdentityMismatch_;
 #endif
-    if (!pendingHandoff_.allows(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target)),
+    if (!pendingHandoff_.allows(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(normTarget)),
         pendingHandoff_.transaction(), sameIdentity, handoffNow())) return false;
     const HWND fgNow = GetForegroundWindow();
-    if (fgNow == target) return true;
+    if (fgNow == entryHw || (fgNow && isSameOrOwnedBy(fgNow, entryHw))) return true;
     return pendingHandoff_.awaitingConfirm() &&
         (fgNow == nullptr || static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fgNow)) == pendingHandoff_.fgBefore());
 }
@@ -1388,10 +1526,17 @@ void StageDeckApp::onForegroundChanged(const win::TrackerEvent& ev) {
     if (const auto stageGroup = model_.stage().groupId) {
         if (const Group* grp = model_.findGroup(*stageGroup)) {
             const std::vector<WindowId> members = grp->windows;
+            bool restoredAny = false;
             for (WindowId wid : members) {
                 const HWND mhw = toHwnd(wid);
                 if (dragController_.active() && mhw == dragWindowHwnd_) continue;
-                if (mover_.isHidden(mhw)) restoreOne(mhw);
+                if (mover_.isHidden(mhw)) {
+                    restoreOne(mhw);
+                    restoredAny = true;
+                }
+            }
+            if ((restoredAny || hidden) && members.size() > 1) {
+                mover_.applyGroupZOrderNoActivate(members);
             }
         }
     }
@@ -1403,10 +1548,21 @@ void StageDeckApp::onTrackerEvent(const win::TrackerEvent& ev) {
     switch (ev.kind) {
     case win::TrackerEventKind::Added: {
         refreshCachedVisualInfo(hw, &ev.item);
-        const bool onStage = !hideAllMode() && GetForegroundWindow() == hw;
+        const HWND fgNow = GetForegroundWindow();
+        const bool onStage = !hideAllMode() && fgNow && isSameOrOwnedBy(fgNow, hw);
         model_.addWindowAsNewGroup(ev.item, onStage, true);
         SD_LOG_INFO("tracker", "Added: %s onStage=%d",
             win::WindowTracker::describeSafe(ev.item).c_str(), onStage ? 1 : 0);
+        if (started_) {
+            if (onStage && topBarOverlay_) {
+                topBarOverlay_->onForegroundWindowChanged(hw);
+            }
+            syncStripDesktopContext();
+            applyDesktopIconsVisibility();
+            if (!flightController_.active() && !dragController_.active() && !pendingHandoff_.active()) {
+                hideWindows(false);
+            }
+        }
         break;
     }
     case win::TrackerEventKind::Updated:
@@ -1431,11 +1587,10 @@ void StageDeckApp::onTrackerEvent(const win::TrackerEvent& ev) {
         }
         chromiumWatches_.erase(hw);
         cachedVisualInfo_.erase(hw);
-        if (dragController_.onWindowRemoved(ev.item.hwnd)) {
-            if (stripOverlay_) stripOverlay_->setHideTopBadgeGroups({});
-            dragNewSlot0GroupId_ = 0;
-            dragWindowHwnd_ = nullptr;
-            dragHiddenByUs_ = false;
+        if (dragController_.active() && dragWindowHwnd_ == hw) {
+            abortActiveDragCleanup(false);
+        } else if (dragController_.onWindowRemoved(ev.item.hwnd)) {
+            abortActiveDragCleanup(false);
         }
         if (flightController_.isWindowTracked(ev.item.hwnd)) {
             flightController_.removeWindow(ev.item.hwnd);
@@ -1476,27 +1631,39 @@ void StageDeckApp::onDisplayTimer() {
     endPendingHandoff(HandoffEnd::Cancelled);
     cancelActiveFlight("display change", 4);
     mover_.restoreSnapAfterDrag();
+    cachedMonitors_ = win::safe::enumerateMonitors();
     tracker_.refreshAll();
     if (stripOverlay_) {
         stripOverlay_->onDisplayChanged();
+        const RECT mon = stripOverlay_->monitorRect();
+        const float dpi = stripOverlay_->dpiScale();
+        core::DragControllerConfig dcfg = dragController_.config();
+        dcfg.dpiScale = dpi;
+        dcfg.screenWidthPx = static_cast<int>(std::max<LONG>(1, mon.right - mon.left));
+        dcfg.screenHeightPx = static_cast<int>(std::max<LONG>(1, mon.bottom - mon.top));
+        dragController_.setConfig(dcfg);
+        if (topBarOverlay_) {
+            applyTopBarSettingsToOverlay(*topBarOverlay_, mon, dpi);
+            stripOverlay_->setTopBarWindows(topBarOverlay_->barHwnd(), topBarOverlay_->popupHwnd());
+        }
         if (flightOverlay_) {
-            flightOverlay_->onDisplayMetricsChanged(stripOverlay_->monitorRect(), stripOverlay_->dpiScale());
+            flightOverlay_->onDisplayMetricsChanged(mon, dpi);
         }
         if (desktopDrawer_) {
             MONITORINFO mi{ sizeof(mi) };
-            RECT wa = stripOverlay_->monitorRect();
+            RECT wa = mon;
             if (HMONITOR hm = MonitorFromRect(&wa, MONITOR_DEFAULTTONEAREST); hm && GetMonitorInfoW(hm, &mi)) {
                 wa = mi.rcWork;
             }
-            desktopDrawer_->onDisplayMetricsChanged(stripOverlay_->monitorRect(), wa, stripOverlay_->dpiScale());
+            desktopDrawer_->onDisplayMetricsChanged(mon, wa, dpi);
         }
         if (rightDock_) {
             MONITORINFO mi{ sizeof(mi) };
-            RECT wa = stripOverlay_->monitorRect();
+            RECT wa = mon;
             if (HMONITOR hm = MonitorFromRect(&wa, MONITOR_DEFAULTTONEAREST); hm && GetMonitorInfoW(hm, &mi)) {
                 wa = mi.rcWork;
             }
-            rightDock_->onDisplayMetricsChanged(stripOverlay_->monitorRect(), wa, stripOverlay_->dpiScale());
+            rightDock_->onDisplayMetricsChanged(mon, wa, dpi);
         }
         syncSecondaryMonitorHosts();
         syncStrip();
@@ -1577,6 +1744,7 @@ LRESULT CALLBACK StageDeckApp::mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
 LRESULT StageDeckApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msgTaskbarCreated_ != 0 && msg == msgTaskbarCreated_) {
+        findDesktopIconsListView(true);
         installTrayIcon();
         return 0;
     }
@@ -1604,6 +1772,9 @@ LRESULT StageDeckApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (static_cast<int>(wp) == kHotkeyToggleStrip && stripOverlay_ && !shuttingDown_) {
             stripOverlay_->toggleHotkeyReveal();
+            for (auto& host : secondaryHosts_) {
+                if (host && host->stripOverlay) host->stripOverlay->toggleHotkeyReveal();
+            }
             return 0;
         }
         break;
@@ -1693,7 +1864,25 @@ LRESULT StageDeckApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && stripOverlay_) {
             const GroupId gid = static_cast<GroupId>(lp);
             std::vector<visual::CardLayerGeometry> layers;
-            if (!stripOverlay_->snapshotGroupCardGeometry(gid, layers) || layers.empty()) return 0;
+            if (!stripOverlay_->snapshotGroupCardGeometry(gid, layers) || layers.empty()) {
+                // Mirror injectTestClickGroup fallback when AutoHide strip is currently hidden.
+                const auto slotOpt = model_.stripIndexOfGroup(gid);
+                const Group* grp = model_.findGroup(gid);
+                if (!slotOpt.has_value() || !grp || grp->windows.empty()) return 0;
+                std::vector<visual::CaptureSource> srcs;
+                srcs.reserve(grp->windows.size());
+                for (WindowId wid : grp->windows) {
+                    const WindowItem* item = model_.findWindow(wid);
+                    if (!item) continue;
+                    srcs.push_back(visual::CaptureSource{ toHwnd(wid), item->pid, !item->flags.protectedContent });
+                }
+                const int visSlot = std::max(0, static_cast<int>(*slotOpt) - stripOverlay_->controller().targetScroll());
+                const float tilt = stripOverlay_->controller().isVisible() ? stripOverlay_->controller().tilt() : 1.0f;
+                const float sx = stripOverlay_->controller().isVisible() ? stripOverlay_->controller().slideX() : 0.0f;
+                if (!stripOverlay_->computeSlotCardGeometry(srcs, visSlot, layers, tilt, sx) || layers.empty()) {
+                    return 0;
+                }
+            }
             const RectF& r = layers.back().screenRect;
             return beginStripCardPull(gid, std::move(layers),
                 static_cast<int>(std::lround((r.left + r.right) * 0.5f)),
@@ -1931,14 +2120,34 @@ void StageDeckApp::loadAndApplyStartupSettings() {
             SD_LOG_WARN("app", "Failed loading settings (%s); using defaults", err.c_str());
         }
     }
-    if (opts_.stripAlwaysVisible) settings_.stripMode = core::StripDisplayMode::AlwaysVisible;
+    if (opts_.stripAlwaysVisible) {
+        settings_.stripMode = core::StripDisplayMode::AlwaysVisible;
+    } else if (settings_.stripMode == core::StripDisplayMode::AlwaysVisible) {
+        opts_.stripAlwaysVisible = true;
+    }
     if (opts_.reducedMotion) settings_.reducedMotionMode = config::ReducedMotionMode::AlwaysOn;
     if (opts_.enableDesktopBlankStow) settings_.clickDesktopToStow = true;
+    if (!opts_.dryRun && !settings_.enableStaging) {
+        userPaused_ = true;
+    }
+    if (opts_.hotkeySpecStr == L"Ctrl+Alt+Shift+R" && !settings_.rescueHotkey.empty()) {
+        unsigned int m = 0, vk = 0;
+        if (config::parseSettingsHotkey(settings_.rescueHotkey, m, vk)) {
+            opts_.hotkeySpecStr = settings_.rescueHotkey;
+        }
+    }
 }
 
 void StageDeckApp::onDesktopBlankClicked(int screenX, int screenY) {
     if (opts_.dryRun || shuttingDown_ || menuOpen_ || busy_ > 0 || stagingPaused() || rescuePending()) return;
-    if (dragController_.active() || flightController_.active()) return;
+    if (dragController_.active() || flightController_.active() ||
+        stripPull_.phase != StripPullState::Phase::Idle) return;
+    if (stripOverlay_ && settings_.multiMonitorMode == config::MultiMonitorMode::PrimaryOnly) {
+        const RECT mon = stripOverlay_->monitorRect();
+        if (screenX < mon.left || screenX >= mon.right || screenY < mon.top || screenY >= mon.bottom) {
+            return;
+        }
+    }
     // Right-edge "WeChat + AirDrop Folder" workflow protection:
     // Clicking blank desktop next to the right-edge drawer/WeChat must NOT cover, collapse, or stow the workspace.
     if (rightDock_) {
@@ -1946,14 +2155,20 @@ void StageDeckApp::onDesktopBlankClicked(int screenX, int screenY) {
         const auto pillRc = rightDock_->controller().pillBarRectScreen();
         if (static_cast<float>(screenX) >= pillRc.left - 24.0f) return;
     }
+    // Verify the click actually activated desktop (or hit desktop while desktop/own is foreground) so closing a
+    // menu/popup/window positioned over wallpaper never misfires blank-desktop stowing.
+    const HWND fgNow = GetForegroundWindow();
+    const bool desktopOrSelfFg = isDesktopForegroundWindow(fgNow) ||
+        (fgNow == hwnd_) || (desktopDrawer_ && desktopDrawer_->ownsHwnd(fgNow));
     if (!model_.stage().groupId.has_value()) {
         if (desktopDrawer_ && desktopDrawer_->isExpandedOrAnimating() && isBlankDesktopPoint(screenX, screenY)) {
             desktopDrawer_->dismissManually();
         }
         return;
     }
+    if (settings_.onlyShowListDoNotHide) return;
     if (!settings_.clickDesktopToStow && !opts_.enableDesktopBlankStow) return;
-    if (isBlankDesktopPoint(screenX, screenY)) {
+    if (desktopOrSelfFg && isBlankDesktopPoint(screenX, screenY)) {
         SD_LOG_INFO("app", "Blank desktop clicked at (%d,%d); stowing current stage group", screenX, screenY);
         onStowStageRequested();
     }
@@ -1972,6 +2187,10 @@ void StageDeckApp::registerToggleHotkey() {
     unsigned int mods = 0, vk = 0;
     if (config::parseSettingsHotkey(settings_.toggleHotkey, mods, vk)) {
         toggleHotkeyRegistered_ = (RegisterHotKey(hwnd_, kHotkeyToggleStrip, mods, vk) != FALSE);
+        if (!toggleHotkeyRegistered_) {
+            SD_LOG_WARN("app", "RegisterHotKey failed for toggle hotkey '%s' err=%lu",
+                wideToUtf8(settings_.toggleHotkey).c_str(), GetLastError());
+        }
     }
 }
 
@@ -1983,9 +2202,14 @@ void StageDeckApp::unregisterToggleHotkey() {
 }
 
 void StageDeckApp::syncStripDesktopContext() {
+    const bool desktopOrEmpty = !model_.stage().groupId.has_value() || isDesktopForegroundWindow(GetForegroundWindow());
     if (stripOverlay_) {
-        const bool desktopOrEmpty = !model_.stage().groupId.has_value() || isDesktopForegroundWindow(GetForegroundWindow());
         stripOverlay_->setDesktopVisibleContext(desktopOrEmpty);
+    }
+    for (auto& host : secondaryHosts_) {
+        if (host && host->stripOverlay) {
+            host->stripOverlay->setDesktopVisibleContext(desktopOrEmpty);
+        }
     }
     syncDesktopDrawerVisibility();
 }
@@ -1994,8 +2218,7 @@ void StageDeckApp::syncFullscreenSuppression() {
     const HWND fg = GetForegroundWindow();
     bool fsActive = false;
     if (topBarOverlay_) {
-        fsActive = topBarOverlay_->controller().foregroundIsFullscreen() ||
-                   topBarOverlay_->detectForegroundFullscreenOnMonitor(fg);
+        fsActive = topBarOverlay_->detectForegroundFullscreenOnMonitor(fg);
     }
     const bool dragBusy = dragController_.active() ||
         (stripPull_.phase != StripPullState::Phase::Idle) ||
@@ -2007,8 +2230,7 @@ void StageDeckApp::syncFullscreenSuppression() {
     }
     for (auto& host : secondaryHosts_) {
         if (host && host->stripOverlay && host->topBarOverlay) {
-            const bool secFs = host->topBarOverlay->controller().foregroundIsFullscreen() ||
-                               host->topBarOverlay->detectForegroundFullscreenOnMonitor(fg);
+            const bool secFs = host->topBarOverlay->detectForegroundFullscreenOnMonitor(fg);
             host->stripOverlay->setFullscreenHidden(secFs && !dragBusy);
         }
     }
@@ -2055,7 +2277,14 @@ void StageDeckApp::syncDesktopDrawerVisibility() {
 #ifdef STAGEDECK_TEST_HOOKS
     if (opts_.testDisableMouseHook) allowed = false;
 #endif
-    const bool showDrawer = allowed && !rightPanelOpen && !model_.stage().groupId.has_value() && ownOrDesktopFg && !busyAnim;
+    bool showDrawer = allowed && !rightPanelOpen && !model_.stage().groupId.has_value() && ownOrDesktopFg && !busyAnim;
+    if (showDrawer && stripOverlay_) {
+        const RECT mon = stripOverlay_->monitorRect();
+        const HMONITOR hm = MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST);
+        if (hasVisibleUnmanagedAppWindowOnMonitor(hm, GetCurrentProcessId(), mover_)) {
+            showDrawer = false;
+        }
+    }
     desktopDrawer_->setStageEmptyContext(showDrawer);
     desktopDrawer_->syncZOrderBelow(
         topBarOverlay_ ? topBarOverlay_->barHwnd() : nullptr,
@@ -2145,11 +2374,15 @@ void StageDeckApp::onStripCardContextMenu(GroupId groupId, int screenX, int scre
     DestroyMenu(menu);
 
     if (cmd == kIdOpen || cmd == kIdOpenOrig) {
-        if (stripOverlay_) stripOverlay_->injectTestClickGroup(groupId);
+        if (stripOverlay_ && model_.findGroup(groupId)) stripOverlay_->injectTestClickGroup(groupId);
     } else if (cmd == kIdCloseAll) {
+        // Restore hidden windows before sending WM_CLOSE so unsaved-changes prompts are never trapped invisibly.
         for (WindowId wid : members) {
             const HWND hw = toHwnd(wid);
-            if (hw && IsWindow(hw)) PostMessageW(hw, WM_CLOSE, 0, 0);
+            if (hw && IsWindow(hw)) {
+                if (mover_.isHidden(hw)) restoreOne(hw);
+                PostMessageW(hw, WM_CLOSE, 0, 0);
+            }
         }
     } else if (cmd == kIdExcludeProc && !procFile.empty()) {
         std::wstring lower = procFile;
@@ -2170,15 +2403,18 @@ void StageDeckApp::onStripCardContextMenu(GroupId groupId, int screenX, int scre
         syncStrip();
         syncStripDesktopContext();
         applyDesktopIconsVisibility();
-        if (!opts_.settingsPath.empty() || GetFileAttributesW(config::defaultSettingsFilePath().c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (shellChangesAllowed() || !opts_.settingsPath.empty()) {
             const std::wstring sp = !opts_.settingsPath.empty() ? opts_.settingsPath : config::defaultSettingsFilePath();
-            config::saveSettingsToFile(sp, settings_);
+            if (!sp.empty()) config::saveSettingsToFile(sp, settings_);
         }
     } else if (cmd >= kIdSplitBase && cmd < kIdSplitBase + members.size()) {
         const WindowId wid = members[cmd - kIdSplitBase];
-        model_.splitWindowToNewStripTop(wid);
-        syncStrip();
-        syncFlightOverlayAndCaptures();
+        const Group* liveGrp = model_.findGroup(groupId);
+        if (liveGrp && model_.stage().groupId != groupId) {
+            model_.splitWindowToNewStripTop(wid);
+            syncStrip();
+            syncFlightOverlayAndCaptures();
+        }
     }
 }
 
@@ -2459,6 +2695,7 @@ visual::TopBarCallbacks StageDeckApp::buildTopBarCallbacks() {
 }
 
 void StageDeckApp::applyTopBarSettingsToOverlay(visual::TopBarOverlay& tb, const RECT& monRect, float dpiScale) {
+    tb.updateMonitorMetrics(monRect, dpiScale);
     core::TopBarConfig tbCfg = tb.controller().config();
     tbCfg.displayMode = settings_.topBarMode;
     tbCfg.fullscreenImmersive = settings_.topBarFullscreenImmersive;
@@ -2577,15 +2814,40 @@ void StageDeckApp::syncSecondaryMonitorHosts() {
     }
 }
 
+void StageDeckApp::restartWatchdogForHotkeyChange() {
+    if (!opts_.enableWatchdog || opts_.dryRun || shuttingDown_ || sessionEnding_) return;
+    if (phase_ != WatchdogPhase::Ready && phase_ != WatchdogPhase::Starting) return;
+    SD_LOG_INFO("app", "Restarting watchdog to apply new rescue hotkey '%s'",
+        wideToUtf8(opts_.hotkeySpecStr).c_str());
+    // Gracefully retire current watchdog (stopEvent -> normal exit without rescuing) then respawn with new --hotkey.
+    if (stopEvent_) SetEvent(stopEvent_);
+    if (watchdogProcess_) {
+        WaitForSingleObject(watchdogProcess_, 1200);
+    }
+    closeWatchdogHandles();
+    if (stopEvent_) ResetEvent(stopEvent_);
+    respawnTimes_.clear();
+    startWatchdog();
+}
+
 void StageDeckApp::applyRuntimeSettings(const config::AppSettings& next, bool persistToDisk) {
+    const bool prevAutoStart = settings_.autoStart;
+    const bool prevOnlyShowList = settings_.onlyShowListDoNotHide;
+    const std::wstring prevRescueHotkey = opts_.hotkeySpecStr;
+
     settings_ = next;
     settings_.clampAll();
 
-    const bool autoStartChanged = persistToDisk;
+    const bool autoStartChanged = persistToDisk && (settings_.autoStart != prevAutoStart);
     opts_.stripAlwaysVisible = (settings_.stripMode == core::StripDisplayMode::AlwaysVisible);
-    opts_.hotkeySpecStr = settings_.rescueHotkey;
+    if (!settings_.rescueHotkey.empty()) {
+        unsigned int m = 0, vk = 0;
+        if (config::parseSettingsHotkey(settings_.rescueHotkey, m, vk)) {
+            opts_.hotkeySpecStr = settings_.rescueHotkey;
+        }
+    }
 
-    const bool effReduced = settings_.resolveReducedMotion();
+    const bool effReduced = opts_.reducedMotion || settings_.resolveReducedMotion();
     if (stripOverlay_) {
         core::StripControllerConfig scfg{};
         scfg.mode = settings_.stripMode;
@@ -2641,8 +2903,16 @@ void StageDeckApp::applyRuntimeSettings(const config::AppSettings& next, bool pe
         rightDock_->setConfig(rCfg);
     }
 
+    if (opts_.hotkeySpecStr != prevRescueHotkey && started_) {
+        restartWatchdogForHotkeyChange();
+    }
     registerToggleHotkey();
     tracker_.updateExcludedProcessesLive(buildEffectiveExcludedProcesses());
+
+    if (!prevOnlyShowList && settings_.onlyShowListDoNotHide && !opts_.dryRun) {
+        cancelActiveFlight("only-show-list enabled", 12);
+        restoreEverything("only-show-list enabled");
+    }
 
     if (settings_.enableStaging == stagingPaused() && !opts_.dryRun) {
         toggleStaging();
@@ -2864,12 +3134,15 @@ int StageDeckApp::startUp() {
             testAfterRestoreCrashArmed_ = (opts_.testFlightCrashPoint == 2);
 #endif
             flightController_.setConfig(fcfg);
+            cachedMonitors_ = win::safe::enumerateMonitors();
             core::DragControllerConfig dcfg{};
             dcfg.layout = scfg.layout;
             dcfg.motion = scfg.motion;
             dcfg.dpiScale = stripOverlay_->dpiScale();
             dcfg.screenWidthPx = static_cast<int>(std::max<LONG>(1,
                 stripOverlay_->monitorRect().right - stripOverlay_->monitorRect().left));
+            dcfg.screenHeightPx = static_cast<int>(std::max<LONG>(1,
+                stripOverlay_->monitorRect().bottom - stripOverlay_->monitorRect().top));
             dcfg.reducedMotion = scfg.reducedMotion;
             dcfg.smoothGapInsert = settings_.smoothGapShiftAndInsertAtGap;
             dragController_.setConfig(dcfg);
@@ -2923,6 +3196,9 @@ int StageDeckApp::startUp() {
                 if (!flightController_.active() && !dragController_.active() && settings_.hoverFullscreenPreview) {
                     syncFlightOverlayAndCaptures();
                 }
+            });
+            stripOverlay_->setScrollChangedCallback([this](int newScroll) {
+                model_.setScrollIndex(newScroll);
             });
             stripOverlay_->setHoverShowTitle(settings_.hoverShowTitle);
             bool wantDesktopHook = !opts_.dryRun &&
@@ -3283,8 +3559,23 @@ void StageDeckApp::resolveFlightTranslucentParams(
 }
 
 RectF StageDeckApp::visibleExtRectForWindow(HWND hw, const CachedVisualInfo& info) const {
-    if (info.isUlw && mover_.isHidden(hw)) {
-        return info.extRect;
+    if ((info.isUlw && mover_.isHidden(hw)) || IsIconic(hw)) {
+        if (info.extRect.width() > 0 && info.extRect.height() > 0) {
+            return info.extRect;
+        }
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(hw, &wp) &&
+            wp.rcNormalPosition.right > wp.rcNormalPosition.left &&
+            wp.rcNormalPosition.bottom > wp.rcNormalPosition.top) {
+            return RectF{
+                static_cast<float>(wp.rcNormalPosition.left),
+                static_cast<float>(wp.rcNormalPosition.top),
+                static_cast<float>(wp.rcNormalPosition.right),
+                static_cast<float>(wp.rcNormalPosition.bottom),
+            };
+        }
+        return RectF{ 0.0f, 0.0f, 400.0f, 300.0f };
     }
     RECT ext{};
     if (!info.isUlw &&
@@ -3510,6 +3801,11 @@ void StageDeckApp::syncFlightOverlayAndCaptures() {
         }
     }
 
+    for (auto& host : secondaryHosts_) {
+        if (host && host->stripOverlay) {
+            host->stripOverlay->setExcludedGroups(excluded);
+        }
+    }
     stripOverlay_->setExcludedGroups(std::move(excluded));
     stripOverlay_->setExtraCaptureSources(std::move(extraCaptures));
     stripOverlay_->setExternalAnimating(
@@ -3578,24 +3874,7 @@ void StageDeckApp::cancelActiveFlight(const char* why, int reasonCode) {
     }
     flightController_.clear();
     if (dragController_.active()) {
-        const HWND dragHw = dragWindowHwnd_;
-        const bool wasDragShown = dragController_.isDragging();
-        dragController_.clear();
-        dragWindowHwnd_ = nullptr;
-        dragHiddenByUs_ = false;
-        dragOsMoveCancelled_ = false;
-        dragEscSawDuringMove_ = false;
-        dragNewSlot0GroupId_ = 0;
-        if (fgAtHide_ == dragHw) fgAtHide_ = nullptr;
-        if (stripOverlay_) {
-            stripOverlay_->setHideTopBadgeGroups({});
-            if (wasDragShown) {
-                stripOverlay_->notifyDragEnd(1000.0f, 500.0f, stripOverlay_->currentClockMs());
-            }
-        }
-        if (dragHw && mover_.isHidden(dragHw)) {
-            restoreOne(dragHw);
-        }
+        abortActiveDragCleanup(true);
     }
     if (flightOverlay_) flightOverlay_->clearAndHide();
     if (stripOverlay_) {
@@ -3605,6 +3884,11 @@ void StageDeckApp::cancelActiveFlight(const char* why, int reasonCode) {
         stripOverlay_->setExternalAnimating(false);
         stripOverlay_->forceRedrawNow();
     }
+    for (auto& host : secondaryHosts_) {
+        if (host && host->stripOverlay) {
+            host->stripOverlay->setExcludedGroups({});
+        }
+    }
 }
 
 bool StageDeckApp::isPrematurelyExposed(HWND hw) const {
@@ -3613,8 +3897,12 @@ bool StageDeckApp::isPrematurelyExposed(HWND hw) const {
     if (!e) return false;
     if (e->hideMethod == HideMethod::OffscreenSharedThumb) {
         RectPx now{};
+        if (!win::safe::readWindowRect(hw, now)) return false;
+        if (!cachedMonitors_.empty()) {
+            return win::safe::intersectsAnyMonitor(now, cachedMonitors_);
+        }
         const auto mons = win::safe::enumerateMonitors();
-        return win::safe::readWindowRect(hw, now) && !mons.empty() && win::safe::intersectsAnyMonitor(now, mons);
+        return !mons.empty() && win::safe::intersectsAnyMonitor(now, mons);
     }
     return !win::safe::looksHiddenByUs(hw);
 }
@@ -3681,6 +3969,8 @@ void StageDeckApp::onCardClicked(
     const Group* inGrp = model_.findGroup(targetGroupId);
     if (!inGrp || inGrp->windows.empty()) return;
 
+    finalizePendingDragTail();
+
     // Validate all incoming members before touching foreground or stage model.
     for (WindowId wid : inGrp->windows) {
         const HWND hw = toHwnd(wid);
@@ -3693,6 +3983,24 @@ void StageDeckApp::onCardClicked(
     }
 
     const HWND inTopHwnd = toHwnd(inGrp->windows.back());
+    // List-only mode: focus & raise the clicked group without hiding or flying away any other window.
+    if (settings_.onlyShowListDoNotHide) {
+        const std::vector<WindowId> inWids = inGrp->windows;
+        for (WindowId wid : inWids) {
+            const HWND hw = toHwnd(wid);
+            if (mover_.isHidden(hw)) restoreOne(hw);
+            if (IsIconic(hw)) ShowWindowAsync(hw, SW_RESTORE);
+        }
+        SetForegroundWindow(resolveEffectiveActivationTarget(inTopHwnd));
+        model_.activateGroup(targetGroupId);
+        if (inWids.size() > 1) mover_.applyGroupZOrderNoActivate(inWids);
+        if (topBarOverlay_) topBarOverlay_->onForegroundWindowChanged(inTopHwnd);
+        syncStripDesktopContext();
+        applyDesktopIconsVisibility();
+        syncStrip();
+        return;
+    }
+
     const uint64_t tx = ++nextHandoffTransaction_;
     const std::optional<GroupId> outGroupId = model_.stage().groupId;
 
@@ -3740,8 +4048,11 @@ void StageDeckApp::onCardClicked(
     skipFgGate = opts_.testIsolatedNoFg;
 #endif
     const bool inTopWasHidden = mover_.isHidden(inTopHwnd);
+    const HWND curFgBeforeClick = GetForegroundWindow();
+    const bool alreadyFgHidden = inTopWasHidden && curFgBeforeClick && isSameOrOwnedBy(curFgBeforeClick, inTopHwnd);
+    bool usePendingHandoff = false;
     if (!skipFgGate) {
-        if (inTopWasHidden) {
+        if (inTopWasHidden && !alreadyFgHidden) {
             if (!beginPendingHandoff(inTopHwnd, tx)) {
                 SD_LOG_WARN("flight", "Foreground handoff refused on click tx=%llu target=0x%llX reason=%d",
                     static_cast<unsigned long long>(tx),
@@ -3751,9 +4062,10 @@ void StageDeckApp::onCardClicked(
                 notifyUser(L"没能切到这个窗口，请再点一次");
                 return;
             }
-        } else {
+            usePendingHandoff = true;
+        } else if (!inTopWasHidden) {
             SetLastError(0);
-            if (!SetForegroundWindow(inTopHwnd)) {
+            if (!SetForegroundWindow(resolveEffectiveActivationTarget(inTopHwnd))) {
                 SD_LOG_WARN("flight", "SetForegroundWindow refused for visible target=0x%llX err=%lu",
                     static_cast<unsigned long long>(inGrp->windows.back()), GetLastError());
                 rollbackCarriedPending();
@@ -3887,7 +4199,7 @@ void StageDeckApp::onCardClicked(
 
         if (!hideGroupForFlight(*outGroupId, hiddenHere)) {
             if (!flightController_.active()) flightOverlay_->clearAndHide();
-            if (inTopWasHidden) {
+            if (usePendingHandoff) {
                 endPendingHandoff(HandoffEnd::Error);
             }
             rollbackCarriedPending();
@@ -3899,7 +4211,7 @@ void StageDeckApp::onCardClicked(
     // Commit StageModel swap/activation atomically.
     if (!model_.activateGroup(targetGroupId)) {
         for (HWND h : hiddenHere) restoreOne(h);
-        if (inTopWasHidden) endPendingHandoff(HandoffEnd::Error);
+        if (usePendingHandoff) endPendingHandoff(HandoffEnd::Error);
         rollbackCarriedPending();
         return;
     }
@@ -3918,12 +4230,13 @@ void StageDeckApp::onCardClicked(
     stripOverlay_->setExcludedGroups(preExcluded);
     syncStrip();
 
+    const int liveScroll = stripOverlay_->controller().targetScroll();
     std::vector<core::FlightWindowSpec> outgoingSpecs;
     if (outGroupId.has_value()) {
         outgoingSpecs = buildOutgoingFlightSpecs(
             *outGroupId,
             model_.strip().orderedGroupIds,
-            model_.strip().scrollIndex,
+            liveScroll,
             stripVisibleNow);
     }
 
@@ -3940,7 +4253,7 @@ void StageDeckApp::onCardClicked(
         for (GroupId ogid : activeOutgoingGroups) {
             if (outGroupId && ogid == *outGroupId) continue;
             const auto retargetSpecs = buildOutgoingFlightSpecs(
-                ogid, model_.strip().orderedGroupIds, model_.strip().scrollIndex, stripVisibleNow);
+                ogid, model_.strip().orderedGroupIds, liveScroll, stripVisibleNow);
             if (!retargetSpecs.empty()) {
                 flightController_.retargetGroup(ogid, tx, startNowMs, core::FlightRole::Outgoing, retargetSpecs);
             }
@@ -3949,7 +4262,7 @@ void StageDeckApp::onCardClicked(
 
     flightController_.startTransition(tx, startNowMs, incomingSpecs, outgoingSpecs);
     activeIncomingTx_ = tx;
-    activeIncomingHasPending_ = inTopWasHidden && !skipFgGate;
+    activeIncomingHasPending_ = usePendingHandoff;
     lastFlightCancelReason_ = 0;
     syncFlightOverlayAndCaptures();
     stripOverlay_->forceRedrawNow();
@@ -3967,13 +4280,20 @@ bool StageDeckApp::onStowStageRequested() {
 
     if (opts_.dryRun) {
         SD_LOG_INFO("flight", "[dry-run] stow stage group=%llu planned (scroll=%d)",
-            static_cast<unsigned long long>(*outGroupId), model_.strip().scrollIndex);
+            static_cast<unsigned long long>(*outGroupId), stripOverlay_->controller().targetScroll());
         return true;
     }
 
+    if (settings_.onlyShowListDoNotHide) return false;
     if (busy_ > 0 || shuttingDown_ || stagingPaused() || rescuePending() || !canHide() ||
         startupRecoveryBlock_ != win::StartupRecoveryBlock::None) {
         return false;
+    }
+
+    finalizePendingDragTail();
+    HWND stowedTopHw = nullptr;
+    if (const Group* og = model_.findGroup(*outGroupId); og && !og->windows.empty()) {
+        stowedTopHw = toHwnd(og->windows.back());
     }
 
     std::vector<HWND> hiddenHere;
@@ -3987,6 +4307,10 @@ bool StageDeckApp::onStowStageRequested() {
         for (HWND h : hiddenHere) restoreOne(h);
         return false;
     }
+    transferForegroundAfterStow(stowedTopHw);
+    model_.setScrollIndex(0);
+    stripOverlay_->setTargetScroll(0, true);
+    if (topBarOverlay_) topBarOverlay_->onStageEmptied();
     syncStripDesktopContext();
     applyDesktopIconsVisibility();
     autoPauseBackgroundMediaIfEnabled();
@@ -3997,10 +4321,11 @@ bool StageDeckApp::onStowStageRequested() {
     stripOverlay_->setExcludedGroups(preExcluded);
     syncStrip();
 
+    const int liveScroll = stripOverlay_->controller().targetScroll();
     const auto stowSpecs = buildOutgoingFlightSpecs(
         *outGroupId,
         model_.strip().orderedGroupIds,
-        model_.strip().scrollIndex,
+        liveScroll,
         stripVisibleNow);
 
     const uint64_t tx = ++nextHandoffTransaction_;
@@ -4012,7 +4337,7 @@ bool StageDeckApp::onStowStageRequested() {
     SD_LOG_INFO("flight", "Started stow tx=%llu group=%llu scroll=%d",
         static_cast<unsigned long long>(tx),
         static_cast<unsigned long long>(*outGroupId),
-        model_.strip().scrollIndex);
+        liveScroll);
     return true;
 }
 
@@ -4057,11 +4382,7 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
 
     if (dragController_.active()) {
         if (dragWindowHwnd_ && !IsWindow(dragWindowHwnd_)) {
-            dragController_.clear();
-            stripOverlay_->setHideTopBadgeGroups({});
-            dragNewSlot0GroupId_ = 0;
-            dragWindowHwnd_ = nullptr;
-            dragHiddenByUs_ = false;
+            abortActiveDragCleanup(false);
             syncFlightOverlayAndCaptures();
             stripOverlay_->forceRedrawNow();
             return;
@@ -4079,8 +4400,15 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
                 const bool dragBtnDown = (GetAsyncKeyState(dragBtnVk) & 0x8000) != 0;
                 const bool stillInMoveLoop = hasExternalDragOrResize(dragWindowHwnd_) || dragBtnDown;
                 if (stillInMoveLoop) {
-                    updateWindowDragMove(static_cast<float>(pt.x), static_cast<float>(pt.y), false);
+                    if (!updateWindowDragMove(static_cast<float>(pt.x), static_cast<float>(pt.y), false)) {
+                        return;
+                    }
                 } else {
+                    if (!dragMovedPastThreshold_) {
+                        abortActiveDragCleanup(false);
+                        syncFlightOverlayAndCaptures();
+                        return;
+                    }
                     RECT nowRc{};
                     const bool snappedBackToStart = !dragOsMoveCancelled_ && dragWindowHwnd_ &&
                         !mover_.isHidden(dragWindowHwnd_) &&
@@ -4104,8 +4432,15 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
             const int monH = static_cast<int>(mon.bottom - mon.top);
             const int curGroups = std::max(1, static_cast<int>(model_.strip().orderedGroupIds.size()));
             const auto geom = core::computeSlotGeometry(monH, stripOverlay_->dpiScale(), curGroups, stripCtrl.config().layout, monW);
+            int targetSlot = dragTargetVisSlot_;
+            if (dragNewSlot0GroupId_ != 0) {
+                if (auto absIdx = model_.stripIndexOfGroup(dragNewSlot0GroupId_)) {
+                    targetSlot = *absIdx - stripCtrl.targetScroll();
+                }
+            }
+            targetSlot = std::clamp(targetSlot, 0, std::max(0, geom.visibleCount - 1));
             const RectF s0Local = core::computeCardLayer(
-                core::computeSlotBox(geom, 0),
+                core::computeSlotBox(geom, targetSlot),
                 dragController_.startSpec().startWindowRect.width(),
                 dragController_.startSpec().startWindowRect.height(),
                 0, 1, stripCtrl.config().layout);
@@ -4261,7 +4596,8 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
         if (req.transactionId != flightController_.latestTransactionId()) continue;
 
         if (pendingHandoff_.active() && pendingHandoff_.target() && toHwnd(pendingHandoff_.target()->hwnd) == hw) {
-            if (!pendingHandoff_.confirmed() && GetForegroundWindow() != hw) {
+            const HWND fgNow = GetForegroundWindow();
+            if (!pendingHandoff_.confirmed() && !(fgNow && isSameOrOwnedBy(fgNow, hw))) {
                 SD_LOG_WARN("flight", "Landing with unconfirmed foreground tx=%llu hwnd=0x%llX",
                     static_cast<unsigned long long>(req.transactionId), static_cast<unsigned long long>(req.hwnd));
                 endPendingHandoff(HandoffEnd::Error);
@@ -4273,10 +4609,11 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
             lastHandoffEnd_ = HandoffEnd::Complete;
             activeIncomingHasPending_ = false;
         }
-        activeIncomingTx_ = 0;
-        activeIncomingHasPending_ = false;
 
         if (mover_.isHidden(hw)) {
+            if (const auto pit = pendingPulledRawRects_.find(req.hwnd); pit != pendingPulledRawRects_.end()) {
+                mover_.updateHiddenOriginalRect(hw, pit->second);
+            }
             std::string reason;
             win::MoveStatus st = win::MoveStatus::Ok;
             {
@@ -4299,8 +4636,12 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
             const RectPx pr = pit->second;
             pendingPulledRawRects_.erase(pit);
             if (!IsZoomed(hw) && IsWindow(hw)) {
-                SetWindowPos(hw, nullptr, pr.left, pr.top, pr.width(), pr.height(),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                RECT curW{};
+                if (!GetWindowRect(hw, &curW) ||
+                    std::abs(curW.left - pr.left) > 1 || std::abs(curW.top - pr.top) > 1) {
+                    SetWindowPos(hw, nullptr, pr.left, pr.top, pr.width(), pr.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
                 if (WindowItem* mut = model_.findWindowMutable(req.hwnd)) {
                     mut->originalRect = pr;
                     refreshCachedVisualInfo(hw, mut);
@@ -4316,6 +4657,19 @@ void StageDeckApp::onFlightTick(double nowMs, uint64_t dwmFlushCount) {
             static_cast<unsigned long long>(req.hwnd),
             static_cast<unsigned long long>(req.transactionId),
             static_cast<unsigned long long>(dwmFlushCount));
+    }
+    if (activeIncomingTx_ != 0) {
+        bool anyStillFlying = false;
+        for (WindowId wid : flightController_.trackedWindowsForRole(core::FlightRole::Incoming)) {
+            if (!flightController_.isWindowWaitingHandoff(wid)) {
+                anyStillFlying = true;
+                break;
+            }
+        }
+        if (!anyStillFlying) {
+            activeIncomingTx_ = 0;
+            activeIncomingHasPending_ = false;
+        }
     }
     for (GroupId gid : restoredGroups) {
         if (const Group* grp = model_.findGroup(gid)) {
@@ -4393,12 +4747,27 @@ void StageDeckApp::onMoveSizeHookMessage(WPARAM wp, LPARAM lp) {
             pt.x = (r.left + r.right) / 2;
             pt.y = r.top + 20;
         }
+        // Distinguish window resizing from titlebar dragging so grabbing a left/right resize border never shrinks or stows the window.
+        if (!IsHungAppWindow(target)) {
+            DWORD_PTR htRes = 0;
+            if (SendMessageTimeoutW(target, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 15, &htRes)) {
+                if (isResizeHitTest(static_cast<LRESULT>(htRes))) {
+                    return;
+                }
+            }
+        }
         beginWindowDrag(target, static_cast<float>(pt.x), static_cast<float>(pt.y), false);
     } else if (wp == 2) {
         if (!dragController_.isDragging() || dragWindowHwnd_ != target || dragSimulatedByTest_) return;
         const int dragBtnVk = (GetSystemMetrics(SM_SWAPBUTTON) != 0) ? VK_RBUTTON : VK_LBUTTON;
         if (dragOsMoveCancelled_ && ((GetAsyncKeyState(dragBtnVk) & 0x8000) != 0)) {
             // Our own WM_CANCELMODE ended OS SC_MOVE so DComp proxy tracks cursor without Windows Snap.
+            return;
+        }
+        if (!dragMovedPastThreshold_) {
+            abortActiveDragCleanup(false);
+            syncFlightOverlayAndCaptures();
             return;
         }
         const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0 || dragEscSawDuringMove_;
@@ -4418,16 +4787,74 @@ void StageDeckApp::onMoveSizeHookMessage(WPARAM wp, LPARAM lp) {
     }
 }
 
+void StageDeckApp::abortActiveDragCleanup(bool restoreWindow) {
+    mover_.restoreSnapAfterDrag();
+    if (rightDock_) rightDock_->setDragDropHover(false);
+    model_.setDragTarget(std::nullopt);
+    const HWND dragHw = dragWindowHwnd_;
+    const bool wasDragShown = dragController_.isDragging();
+    dragController_.clear();
+    dragWindowHwnd_ = nullptr;
+    dragHiddenByUs_ = false;
+    dragOsMoveCancelled_ = false;
+    dragEscSawDuringMove_ = false;
+    dragMovedPastThreshold_ = false;
+    dragTargetVisSlot_ = 0;
+    dragNewSlot0GroupId_ = 0;
+    if (fgAtHide_ == dragHw) fgAtHide_ = nullptr;
+    if (stripOverlay_) {
+        stripOverlay_->setHideTopBadgeGroups({});
+        if (wasDragShown) {
+            stripOverlay_->notifyDragEnd(
+                core::StripInputGate::kOutside, core::StripInputGate::kOutside,
+                stripOverlay_->currentClockMs());
+        }
+    }
+    if (restoreWindow && dragHw && IsWindow(dragHw) && mover_.isHidden(dragHw)) {
+        restoreOne(dragHw);
+    }
+}
+
+void StageDeckApp::transferForegroundAfterStow(HWND stowedHwnd) {
+    if (opts_.dryRun) return;
+    if (const auto stageGid = model_.stage().groupId) {
+        if (const Group* grp = model_.findGroup(*stageGid); grp && !grp->windows.empty()) {
+            const HWND remTop = toHwnd(grp->windows.back());
+            if (remTop && remTop != stowedHwnd && IsWindow(remTop) && !mover_.isHidden(remTop)) {
+                SetForegroundWindow(resolveEffectiveActivationTarget(remTop));
+                if (topBarOverlay_) topBarOverlay_->onForegroundWindowChanged(remTop);
+                if (fgAtHide_ == stowedHwnd) fgAtHide_ = nullptr;
+                return;
+            }
+        }
+    }
+    // Stage is now empty: move OS foreground cleanly off the stowed window onto the desktop shell so
+    // keyboard input never leaks to an invisible window and clicking the stowed card later never deadlocks.
+    HWND desk = GetShellWindow();
+    if (!desk || !IsWindow(desk)) desk = FindWindowW(L"Progman", nullptr);
+    if (desk && IsWindow(desk)) {
+        SetForegroundWindow(desk);
+    }
+    const HWND fgAfter = GetForegroundWindow();
+    if (stowedHwnd && fgAfter && isSameOrOwnedBy(fgAfter, stowedHwnd)) {
+        fgAtHide_ = fgAfter;
+    } else if (fgAtHide_ == stowedHwnd) {
+        fgAtHide_ = nullptr;
+    }
+}
+
 void StageDeckApp::finalizePendingDragTail() {
     if (!dragController_.active()) return;
     if (stripOverlay_) {
         stripOverlay_->setHideTopBadgeGroups({});
     }
     dragNewSlot0GroupId_ = 0;
+    dragTargetVisSlot_ = 0;
     dragWindowHwnd_ = nullptr;
     dragHiddenByUs_ = false;
     dragOsMoveCancelled_ = false;
     dragEscSawDuringMove_ = false;
+    dragMovedPastThreshold_ = false;
     dragController_.clear();
 }
 
@@ -4470,7 +4897,8 @@ void StageDeckApp::stowDraggedWindowAtPreDragRect(HWND hw, WindowId wid) {
 
 bool StageDeckApp::beginWindowDrag(HWND target, float grabX, float grabY, bool simulatedByTest) {
     if (!stripOverlay_ || !flightOverlay_ || !target || !IsWindow(target)) return false;
-    if (opts_.dryRun || busy_ > 0 || shuttingDown_ || stagingPaused() || rescuePending() || !canHide() ||
+    if (opts_.dryRun || (!simulatedByTest && settings_.onlyShowListDoNotHide) ||
+        busy_ > 0 || shuttingDown_ || stagingPaused() || rescuePending() || !canHide() ||
         startupRecoveryBlock_ != win::StartupRecoveryBlock::None) {
         return false;
     }
@@ -4502,6 +4930,10 @@ bool StageDeckApp::beginWindowDrag(HWND target, float grabX, float grabY, bool s
     dragHiddenByUs_ = false;
     dragOsMoveCancelled_ = false;
     dragEscSawDuringMove_ = false;
+    dragGrabX_ = grabX;
+    dragGrabY_ = grabY;
+    dragMovedPastThreshold_ = simulatedByTest;
+    dragTargetVisSlot_ = 0;
     dragNewSlot0GroupId_ = 0;
 
     if (settings_.disableSnapDuringDrag && !simulatedByTest && !opts_.dryRun) {
@@ -4551,6 +4983,7 @@ bool StageDeckApp::beginWindowDrag(HWND target, float grabX, float grabY, bool s
     dcfg.motion = scfg.motion;
     dcfg.dpiScale = dpi;
     dcfg.screenWidthPx = monW;
+    dcfg.screenHeightPx = monH;
     dcfg.reducedMotion = scfg.reducedMotion;
     dcfg.smoothGapInsert = settings_.smoothGapShiftAndInsertAtGap;
     dragController_.setConfig(dcfg);
@@ -4578,12 +5011,38 @@ bool StageDeckApp::beginWindowDrag(HWND target, float grabX, float grabY, bool s
         grabX, grabY,
         dragController_.anchorRatioX(), dragController_.anchorRatioY());
 
-    updateWindowDragMove(grabX, grabY);
+    if (simulatedByTest) {
+        updateWindowDragMove(grabX, grabY);
+    } else {
+        syncFlightOverlayAndCaptures();
+    }
     return true;
 }
 
 bool StageDeckApp::updateWindowDragMove(float screenX, float screenY, bool syncOverlay) {
     if (!dragController_.isDragging() || !stripOverlay_) return false;
+    if (!dragSimulatedByTest_ && !dragMovedPastThreshold_) {
+        // Detect frameless/custom-chrome resize (dimensions changed while cursor near border) and abort cleanly.
+        RECT curRc{};
+        if (dragWindowHwnd_ && IsWindow(dragWindowHwnd_) && !mover_.isHidden(dragWindowHwnd_) &&
+            GetWindowRect(dragWindowHwnd_, &curRc)) {
+            const int curW = curRc.right - curRc.left;
+            const int curH = curRc.bottom - curRc.top;
+            if (std::abs(curW - dragStartRawRect_.width()) > 2 ||
+                std::abs(curH - dragStartRawRect_.height()) > 2) {
+                abortActiveDragCleanup(false);
+                syncFlightOverlayAndCaptures();
+                return false;
+            }
+        }
+        const float threshPx = 10.0f * stripOverlay_->dpiScale();
+        const float dx = screenX - dragGrabX_;
+        const float dy = screenY - dragGrabY_;
+        if ((dx * dx + dy * dy) < (threshPx * threshPx)) {
+            return true;
+        }
+        dragMovedPastThreshold_ = true;
+    }
     const double nowMs = stripOverlay_->currentClockMs();
     stripOverlay_->notifyDragMove(screenX, screenY, nowMs);
     if (rightDock_ && rightDock_->isEnabled()) {
@@ -4604,8 +5063,8 @@ bool StageDeckApp::updateWindowDragMove(float screenX, float screenY, bool syncO
                 }
             }
         }
-        // Render proxy above real window before hiding so there is zero empty gap on transition.
-        if (syncOverlay) syncFlightOverlayAndCaptures();
+        // Always render proxy above real window BEFORE hiding so there is zero 1-frame gap on strip entry.
+        syncFlightOverlayAndCaptures();
         if (const WindowItem* item = model_.findWindow(dragController_.draggedWindow())) {
             tracker_.markStowed(dragWindowHwnd_, true);
             std::string reason;
@@ -4632,6 +5091,13 @@ bool StageDeckApp::updateWindowDragMove(float screenX, float screenY, bool syncO
                     PostMessageW(dragWindowHwnd_, WM_CANCELMODE, 0, 0);
                     dragOsMoveCancelled_ = true;
                 }
+            } else {
+                // Hide failed: abort drag cleanly rather than rendering a duplicate shrinking proxy over the real window.
+                SD_LOG_WARN("drag", "Aborting drag because hideWindow failed (status=%d): %s",
+                    static_cast<int>(st), reason.c_str());
+                abortActiveDragCleanup(false);
+                syncFlightOverlayAndCaptures();
+                return false;
             }
         }
     } else if (!dragOsMoveCancelled_ && !dragController_.inStripZone() && dragWindowHwnd_ &&
@@ -4640,12 +5106,14 @@ bool StageDeckApp::updateWindowDragMove(float screenX, float screenY, bool syncO
         restoreOne(dragWindowHwnd_);
         dragHiddenByUs_ = false;
         if (fgAtHide_ == dragWindowHwnd_) fgAtHide_ = nullptr;
-        const int dstW = std::max(1, static_cast<int>(std::lround(curR.width())));
-        const int dstH = std::max(1, static_cast<int>(std::lround(curR.height())));
+        const RectF& startExt = dragController_.startSpec().startWindowRect;
+        const int dL = dragStartRawRect_.left - static_cast<int>(std::lround(startExt.left));
+        const int dT = dragStartRawRect_.top - static_cast<int>(std::lround(startExt.top));
         SetWindowPos(dragWindowHwnd_, nullptr,
-            static_cast<int>(std::lround(curR.left)),
-            static_cast<int>(std::lround(curR.top)),
-            dstW, dstH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            static_cast<int>(std::lround(curR.left)) + dL,
+            static_cast<int>(std::lround(curR.top)) + dT,
+            dragStartRawRect_.width(), dragStartRawRect_.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         RECT updatedRc{};
         if (GetWindowRect(dragWindowHwnd_, &updatedRc)) {
             if (WindowItem* mut = model_.findWindowMutable(dragController_.draggedWindow())) {
@@ -4686,6 +5154,8 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
         dragHiddenByUs_ = false;
         dragOsMoveCancelled_ = false;
         dragEscSawDuringMove_ = false;
+        dragMovedPastThreshold_ = false;
+        dragTargetVisSlot_ = 0;
         lastDragOutcome_ = pinnedOk ? 5 : 3;
         syncFlightOverlayAndCaptures();
         if (pinnedOk) notifyUser(L"已保存到右侧快捷栏，点击图标即可一键打开或置前");
@@ -4702,27 +5172,23 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
     const int monH = static_cast<int>(mon.bottom - mon.top);
     const int nextGroupCount = std::max(1, static_cast<int>(model_.strip().orderedGroupIds.size()) + 1);
     const auto nextGeom = core::computeSlotGeometry(monH, dpi, nextGroupCount, tokens, monW);
+    const int liveScroll = stripOverlay_->controller().targetScroll();
     int insertIdx = 0;
     if (settings_.smoothGapShiftAndInsertAtGap) {
         const float relY = screenY - static_cast<float>(mon.top);
         insertIdx = core::DragController::computeGapInsertIndex(
             relY, nextGeom.top0, nextGeom.pitch,
             static_cast<int>(model_.strip().orderedGroupIds.size()),
-            model_.strip().scrollIndex);
+            liveScroll);
     }
-    const int visSlot = std::clamp(insertIdx - (insertIdx == 0 ? 0 : model_.strip().scrollIndex),
+    const int visSlot = std::clamp(insertIdx - (insertIdx == 0 ? 0 : liveScroll),
         0, std::max(0, nextGeom.visibleCount - 1));
-    const RectF slot0Local = core::fitSingleCardInSlot(
+    dragTargetVisSlot_ = visSlot;
+    const RectF adjustedSlotLocal = core::computeCardLayer(
         core::computeSlotBox(nextGeom, visSlot),
         dragController_.startSpec().startWindowRect.width(),
-        dragController_.startSpec().startWindowRect.height());
-    RectF adjustedSlotLocal = slot0Local;
-    if (tokens.rightSide) {
-        const RectF sb = core::computeSlotBox(nextGeom, visSlot);
-        const float dx = sb.right - adjustedSlotLocal.right;
-        adjustedSlotLocal.left += dx;
-        adjustedSlotLocal.right += dx;
-    }
+        dragController_.startSpec().startWindowRect.height(),
+        0, 1, tokens);
     const RectF slot0Screen{
         adjustedSlotLocal.left + static_cast<float>(mon.left),
         adjustedSlotLocal.top + static_cast<float>(mon.top),
@@ -4730,6 +5196,7 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
         adjustedSlotLocal.bottom + static_cast<float>(mon.top),
     };
 
+    const RectF startExtBeforeEnd = dragController_.startSpec().startWindowRect;
     const bool stripVisForDrop = stripOverlay_->controller().isVisible();
     const float dropSlot0Tilt = stripVisForDrop ? stripOverlay_->controller().tilt() : 1.0f;
     const float dropSlot0SlideX = stripVisForDrop ? stripOverlay_->controller().slideX() : 0.0f;
@@ -4739,14 +5206,17 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
     stripOverlay_->notifyDragEnd(screenX, screenY, nowMs);
 
     if (dec.action == core::DragDropAction::MergeIntoCard) {
-        stowDraggedWindowAtPreDragRect(dragWindowHwnd_, dec.hwnd);
+        const HWND stowedHw = dragWindowHwnd_;
+        stowDraggedWindowAtPreDragRect(stowedHw, dec.hwnd);
         model_.mergeWindowIntoGroup(dec.hwnd, dec.targetGroupId);
+        transferForegroundAfterStow(stowedHw);
         if (!model_.stage().groupId.has_value()) {
-            if (HWND fg = GetForegroundWindow()) fgAtHide_ = fg;
             if (topBarOverlay_) topBarOverlay_->onStageEmptied();
         }
         lastDragOutcome_ = 1;
         stripOverlay_->setHideTopBadgeGroups({ dec.targetGroupId });
+        syncStripDesktopContext();
+        applyDesktopIconsVisibility();
         syncStrip();
         syncFlightOverlayAndCaptures();
         stripOverlay_->forceRedrawNow();
@@ -4757,13 +5227,17 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
     }
 
     if (dec.action == core::DragDropAction::InsertNewCardAtSlot0) {
-        stowDraggedWindowAtPreDragRect(dragWindowHwnd_, dec.hwnd);
+        const HWND stowedHw = dragWindowHwnd_;
+        stowDraggedWindowAtPreDragRect(stowedHw, dec.hwnd);
         model_.splitWindowToNewStripAt(dec.hwnd, insertIdx);
+        transferForegroundAfterStow(stowedHw);
         if (!model_.stage().groupId.has_value()) {
-            if (HWND fg = GetForegroundWindow()) fgAtHide_ = fg;
             if (topBarOverlay_) topBarOverlay_->onStageEmptied();
         }
-        if (insertIdx == 0) model_.setScrollIndex(0);
+        if (insertIdx == 0) {
+            model_.setScrollIndex(0);
+            stripOverlay_->setTargetScroll(0, true);
+        }
         lastDragOutcome_ = 2;
         dragNewSlot0GroupId_ = model_.groupOfWindow(dec.hwnd).value_or(0);
         syncStripDesktopContext();
@@ -4785,9 +5259,14 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
                 restoreOne(dragWindowHwnd_);
             }
             if (dragSimulatedByTest_ || dragOsMoveCancelled_) {
+                if (IsZoomed(dragWindowHwnd_)) {
+                    ShowWindow(dragWindowHwnd_, SW_RESTORE);
+                }
+                const int dL = dragStartRawRect_.left - static_cast<int>(std::lround(startExtBeforeEnd.left));
+                const int dT = dragStartRawRect_.top - static_cast<int>(std::lround(startExtBeforeEnd.top));
                 SetWindowPos(dragWindowHwnd_, nullptr,
-                    static_cast<int>(std::lround(dec.finalWindowRect.left)),
-                    static_cast<int>(std::lround(dec.finalWindowRect.top)),
+                    static_cast<int>(std::lround(dec.finalWindowRect.left)) + dL,
+                    static_cast<int>(std::lround(dec.finalWindowRect.top)) + dT,
                     dragStartRawRect_.width(), dragStartRawRect_.height(),
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
@@ -4804,6 +5283,8 @@ bool StageDeckApp::endWindowDrag(float screenX, float screenY) {
         dragHiddenByUs_ = false;
         dragOsMoveCancelled_ = false;
         dragEscSawDuringMove_ = false;
+        dragMovedPastThreshold_ = false;
+        dragTargetVisSlot_ = 0;
         syncFlightOverlayAndCaptures();
         SD_LOG_INFO("drag", "Drop outside moved window hwnd=0x%llX",
             static_cast<unsigned long long>(dec.hwnd));
@@ -4819,7 +5300,7 @@ bool StageDeckApp::cancelWindowDrag() {
     if (rightDock_) rightDock_->setDragDropHover(false);
     const double nowMs = stripOverlay_->currentClockMs();
     model_.setDragTarget(std::nullopt);
-    stripOverlay_->notifyDragEnd(1000.0f, 500.0f, nowMs);
+    stripOverlay_->notifyDragEnd(core::StripInputGate::kOutside, core::StripInputGate::kOutside, nowMs);
 
     if (dragWindowHwnd_ && IsWindow(dragWindowHwnd_) && !mover_.isHidden(dragWindowHwnd_)) {
         if (const WindowItem* item = model_.findWindow(dragController_.draggedWindow())) {
@@ -5151,8 +5632,11 @@ bool StageDeckApp::endStripCardPull(int screenX, int screenY, bool cancelled) {
     skipFgGate = opts_.testIsolatedNoFg;
 #endif
     const bool inTopWasHidden = mover_.isHidden(inTopHwnd);
+    const HWND curFgBeforePull = GetForegroundWindow();
+    const bool alreadyFgHidden = inTopWasHidden && curFgBeforePull && isSameOrOwnedBy(curFgBeforePull, inTopHwnd);
+    bool usePendingHandoff = false;
     if (!skipFgGate) {
-        if (inTopWasHidden) {
+        if (inTopWasHidden && !alreadyFgHidden) {
             if (!beginPendingHandoff(inTopHwnd, tx)) {
                 SD_LOG_WARN("drag", "Strip pull foreground handoff refused tx=%llu target=0x%llX reason=%d",
                     static_cast<unsigned long long>(tx),
@@ -5161,7 +5645,8 @@ bool StageDeckApp::endStripCardPull(int screenX, int screenY, bool cancelled) {
                 notifyUser(L"没能把这个窗口拖到前台，请再试一次");
                 return startReturnToStrip();
             }
-        } else if (!SetForegroundWindow(inTopHwnd)) {
+            usePendingHandoff = true;
+        } else if (!inTopWasHidden && !SetForegroundWindow(resolveEffectiveActivationTarget(inTopHwnd))) {
             SD_LOG_WARN("drag", "Strip pull SetForegroundWindow refused target=0x%llX",
                 static_cast<unsigned long long>(grp->windows.back()));
             notifyUser(L"没能把这个窗口拖到前台，请再试一次");
@@ -5275,18 +5760,18 @@ bool StageDeckApp::endStripCardPull(int screenX, int screenY, bool cancelled) {
 
     if (mergingIntoActiveStage) {
         if (!model_.findGroup(*curStageGid)) {
-            if (inTopWasHidden && !skipFgGate) endPendingHandoff(HandoffEnd::Error);
+            if (usePendingHandoff) endPendingHandoff(HandoffEnd::Error);
             return startReturnToStrip();
         }
         for (WindowId wid : pulledWids) {
             if (!model_.mergeWindowIntoGroup(wid, *curStageGid)) {
-                if (inTopWasHidden && !skipFgGate) endPendingHandoff(HandoffEnd::Error);
+                if (usePendingHandoff) endPendingHandoff(HandoffEnd::Error);
                 return startReturnToStrip();
             }
         }
     } else {
         if (!model_.activateGroup(pulledGroupId)) {
-            if (inTopWasHidden && !skipFgGate) endPendingHandoff(HandoffEnd::Error);
+            if (usePendingHandoff) endPendingHandoff(HandoffEnd::Error);
             return startReturnToStrip();
         }
     }
@@ -5305,7 +5790,7 @@ bool StageDeckApp::endStripCardPull(int screenX, int screenY, bool cancelled) {
 
     flightController_.startTransition(tx, nowMs, incomingSpecs, {});
     activeIncomingTx_ = tx;
-    activeIncomingHasPending_ = inTopWasHidden && !skipFgGate;
+    activeIncomingHasPending_ = usePendingHandoff;
     lastFlightCancelReason_ = 0;
     syncFlightOverlayAndCaptures();
     stripOverlay_->forceRedrawNow();

@@ -226,13 +226,21 @@ std::shared_ptr<const PreviewPixels> extractShellIcon(
     }
 
     if (wic) {
-        HICON hsmall = nullptr;
         SHFILEINFOW sfiIcon{};
-        if (SHGetFileInfoW(parsingPath.c_str(), 0, &sfiIcon, sizeof(sfiIcon), SHGFI_ICON | SHGFI_LARGEICON) &&
-            sfiIcon.hIcon) {
-            hsmall = sfiIcon.hIcon;
-            auto px = hiconToPreviewPixels(wic, hsmall);
-            DestroyIcon(hsmall);
+        DWORD_PTR iconOk = 0;
+        if (isRecycleBin) {
+            PIDLIST_ABSOLUTE rbPidl = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &rbPidl)) && rbPidl) {
+                iconOk = SHGetFileInfoW(reinterpret_cast<LPCWSTR>(rbPidl), 0, &sfiIcon, sizeof(sfiIcon),
+                    SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON);
+                CoTaskMemFree(rbPidl);
+            }
+        } else {
+            iconOk = SHGetFileInfoW(parsingPath.c_str(), 0, &sfiIcon, sizeof(sfiIcon), SHGFI_ICON | SHGFI_LARGEICON);
+        }
+        if (iconOk && sfiIcon.hIcon) {
+            auto px = hiconToPreviewPixels(wic, sfiIcon.hIcon);
+            DestroyIcon(sfiIcon.hIcon);
             if (px) return px;
         }
     }
@@ -292,11 +300,15 @@ void DesktopItemsBridge::setCustomDirectory(std::wstring customDir, bool newestF
 }
 
 void DesktopItemsBridge::setExcludedNames(std::vector<std::wstring> excludedNames) {
-    excludedLower_.clear();
+    std::unordered_set<std::wstring> next;
+    next.reserve(excludedNames.size());
     for (const auto& name : excludedNames) {
-        if (!name.empty()) excludedLower_.insert(toLowerCopy(name));
+        if (!name.empty()) next.insert(toLowerCopy(name));
     }
-    lastListHash_ = 0;
+    if (next != excludedLower_) {
+        excludedLower_ = std::move(next);
+        lastListHash_ = 0;
+    }
 }
 
 bool DesktopItemsBridge::refresh() {

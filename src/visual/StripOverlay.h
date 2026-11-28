@@ -150,6 +150,8 @@ public:
     void setCaptureDesktopClicks(bool enable);
     void setCardContextMenuCallback(std::function<void(GroupId groupId, int screenX, int screenY)> cb);
     void setHoverChangedCallback(std::function<void(GroupId hoveredGroupId)> cb);
+    void setScrollChangedCallback(std::function<void(int targetScroll)> cb);
+    void setTargetScroll(int target, bool animate = true);
     void setHoverShowTitle(bool enable);
     void setControllerConfig(const core::StripControllerConfig& config);
     void setDesktopVisibleContext(bool desktopOrEmptyStage);
@@ -288,6 +290,7 @@ private:
     std::function<void(int, int)> desktopClickCallback_;
     std::function<void(GroupId, int, int)> cardContextMenuCallback_;
     std::function<void(GroupId)> hoverChangedCallback_;
+    std::function<void(int)> scrollChangedCallback_;
 
     struct PendingCardPress {
         bool active = false;
