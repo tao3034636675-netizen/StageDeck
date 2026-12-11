@@ -76,7 +76,18 @@ struct DrawerTileVisual {
     RectF tileRectLocal{};
     float hoverScale = 1.0f;
     float hoverAlpha = 0.0f;
+    float liftProgress = 0.0f;
+    float pressProgress = 0.0f;
     bool hovered = false;
+    bool isDragged = false;
+    bool isSettling = false;
+};
+
+struct DrawerDragEndResult {
+    bool wasDragging = false;
+    bool committed = false;
+    int fromIndex = -1;
+    int toIndex = -1;
 };
 
 struct DrawerButtonRects {
@@ -118,6 +129,12 @@ struct DrawerVisualSnapshot {
     int totalRows = 0;
     DrawerButtonHit hoveredButton = DrawerButtonHit::None;
     int hoveredTileIndex = -1;
+    bool dragActive = false;
+    int dragFromIndex = -1;
+    int dragTargetIndex = -1;
+    int settlingTileIndex = -1;
+    float dragLiftProgress = 0.0f;
+    RectF dragPlaceholderRectLocal{};
     std::vector<DrawerTileVisual> tiles;
 };
 
@@ -155,6 +172,16 @@ public:
     DrawerClickResult onMouseClickLocal(float localX, float localY, double nowMs);
     bool onWheel(float deltaNotches, double nowMs);
 
+    // iOS-style long-press / drag tile reordering inside the desktop drawer grid.
+    int hitTestTileAtLocal(float localX, float localY) const noexcept;
+    void setPressedTile(int itemIndex, double nowMs);
+    bool beginTileDrag(int itemIndex, float localX, float localY, double nowMs);
+    bool updateTileDragLocal(float localX, float localY, double nowMs);
+    DrawerDragEndResult endTileDrag(double nowMs, bool cancelled = false);
+    bool isTileDragging() const noexcept { return dragActive_; }
+    bool isTileMotionActive() const noexcept;
+    int dragTargetIndex() const noexcept { return dragTargetIndex_; }
+
     DrawerVisualSnapshot buildSnapshot() const;
 
     RectF cardRectScreen() const noexcept { return cardRectScreen_; }
@@ -172,6 +199,12 @@ private:
     void startClose(double nowMs);
     DrawerButtonHit hitTestButtonLocal(float lx, float ly) const noexcept;
     int hitTestTileLocal(float lx, float ly) const noexcept;
+    std::pair<float, float> slotContentPos(int slotIdx) const noexcept;
+    static int visualSlotForItem(int itemIdx, int dragFromIdx, int dragTargetIdx) noexcept;
+    RectF computeDraggedTileRectLocal() const noexcept;
+    void recomputeDragTarget(double nowMs);
+    void animateTilesToVisualSlots(double nowMs);
+    void snapAllTilePositionsToHome();
 
     DrawerConfig cfg_{};
     RectF monitorRect_{ 0.0f, 0.0f, 1920.0f, 1080.0f };
@@ -211,6 +244,21 @@ private:
     DrawerButtonHit hoveredButton_ = DrawerButtonHit::None;
     int hoveredTileIndex_ = -1;
     std::vector<AnimatedScalar> hoverAnims_;
+    std::vector<AnimatedScalar> tilePosX_;
+    std::vector<AnimatedScalar> tilePosY_;
+
+    int pressedTileIndex_ = -1;
+    AnimatedScalar pressAnim_{ 0.0f };
+
+    bool dragActive_ = false;
+    int dragFromIndex_ = -1;
+    int dragTargetIndex_ = -1;
+    int settlingTileIndex_ = -1;
+    float dragGrabOffsetX_ = 0.0f;
+    float dragGrabOffsetY_ = 0.0f;
+    float dragCursorX_ = 0.0f;
+    float dragCursorY_ = 0.0f;
+    AnimatedScalar dragLiftAnim_{ 0.0f };
 };
 
 } // namespace stagedeck::core

@@ -38,34 +38,58 @@ std::wstring extractFilenameLower(const std::wstring& path) {
     return toLower((pos == std::wstring::npos) ? path : path.substr(pos + 1));
 }
 
-bool queryElevationFromHandle(HANDLE hProc) noexcept {
+struct TokenPrivilegeInfo {
     bool elevated = false;
+    DWORD integrityRid = SECURITY_MANDATORY_MEDIUM_RID;
+    bool accessDenied = false;
+};
+
+TokenPrivilegeInfo queryTokenPrivilegeFromHandle(HANDLE hProc) noexcept {
+    TokenPrivilegeInfo out{};
     HANDLE hTok = nullptr;
     if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
         TOKEN_ELEVATION te{};
         DWORD cb = 0;
         if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &cb)) {
-            elevated = (te.TokenIsElevated != 0);
+            out.elevated = (te.TokenIsElevated != 0);
         }
-        if (!elevated) {
-            BYTE ilBuf[sizeof(TOKEN_MANDATORY_LABEL) + 64]{};
-            DWORD ilCb = sizeof(ilBuf);
-            if (GetTokenInformation(hTok, TokenIntegrityLevel, ilBuf, ilCb, &ilCb)) {
-                auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(ilBuf);
-                const DWORD count = *GetSidSubAuthorityCount(tml->Label.Sid);
-                if (count > 0) {
-                    const DWORD rid = *GetSidSubAuthority(tml->Label.Sid, count - 1);
-                    if (rid >= SECURITY_MANDATORY_HIGH_RID) {
-                        elevated = true;
-                    }
+        BYTE ilBuf[sizeof(TOKEN_MANDATORY_LABEL) + 64]{};
+        DWORD ilCb = sizeof(ilBuf);
+        if (GetTokenInformation(hTok, TokenIntegrityLevel, ilBuf, ilCb, &ilCb)) {
+            auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(ilBuf);
+            const DWORD count = *GetSidSubAuthorityCount(tml->Label.Sid);
+            if (count > 0) {
+                out.integrityRid = *GetSidSubAuthority(tml->Label.Sid, count - 1);
+                if (out.integrityRid >= SECURITY_MANDATORY_HIGH_RID) {
+                    out.elevated = true;
                 }
             }
         }
         CloseHandle(hTok);
     } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-        elevated = true;
+        out.elevated = true;
+        out.integrityRid = SECURITY_MANDATORY_SYSTEM_RID;
+        out.accessDenied = true;
     }
-    return elevated;
+    return out;
+}
+
+const TokenPrivilegeInfo& selfPrivilegeInfo() noexcept {
+    static const TokenPrivilegeInfo kSelf = queryTokenPrivilegeFromHandle(GetCurrentProcess());
+    return kSelf;
+}
+
+bool queryElevationFromHandle(HANDLE hProc) noexcept {
+    const TokenPrivilegeInfo info = queryTokenPrivilegeFromHandle(hProc);
+    return info.elevated || info.accessDenied;
+}
+
+bool queryRequiresHigherPrivilegeThanSelf(HANDLE hProc) noexcept {
+    const TokenPrivilegeInfo target = queryTokenPrivilegeFromHandle(hProc);
+    if (target.accessDenied) return true;
+    const TokenPrivilegeInfo& self = selfPrivilegeInfo();
+    return WindowTracker::isPrivilegeBlocked(
+        target.elevated, target.integrityRid, self.elevated, self.integrityRid);
 }
 
 std::wstring queryImagePathFromHandle(HANDLE hProc) {
@@ -135,7 +159,7 @@ ProcessInfo lookupProcess(DWORD pid) {
     info.start = start;
     info.path = queryImagePathFromHandle(hProc);
     info.fileLower = extractFilenameLower(info.path);
-    info.elevated = queryElevationFromHandle(hProc);
+    info.elevated = queryRequiresHigherPrivilegeThanSelf(hProc);
     CloseHandle(hProc);
 
     if (haveStart && !info.path.empty()) {
@@ -323,6 +347,22 @@ bool WindowTracker::isProcessElevated(DWORD pid) {
     const bool elevated = queryElevationFromHandle(hProc);
     CloseHandle(hProc);
     return elevated;
+}
+
+bool WindowTracker::isCurrentProcessElevated() noexcept {
+    const TokenPrivilegeInfo& self = selfPrivilegeInfo();
+    return self.elevated && self.integrityRid >= SECURITY_MANDATORY_HIGH_RID;
+}
+
+bool WindowTracker::isPrivilegeBlocked(
+    bool targetElevated, DWORD targetIntegrityRid,
+    bool selfElevated, DWORD selfIntegrityRid) noexcept {
+    if (!selfElevated || selfIntegrityRid < SECURITY_MANDATORY_HIGH_RID) {
+        return targetElevated || targetIntegrityRid >= SECURITY_MANDATORY_HIGH_RID;
+    }
+    // Elevated StageDeck (High Integrity) can safely manage standard + admin (High) windows
+    // such as game launchers and Task Manager, while still rejecting strictly higher SYSTEM/PPL processes.
+    return targetIntegrityRid > selfIntegrityRid;
 }
 
 std::string WindowTracker::describeSafe(const WindowItem& item) {

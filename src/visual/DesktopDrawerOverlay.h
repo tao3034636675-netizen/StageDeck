@@ -20,6 +20,7 @@ namespace stagedeck::visual {
 struct DesktopDrawerCallbacks {
     std::function<void()> onCollapsedByUser;
     std::function<void(const core::DesktopDrawerItem&)> onItemOpened;
+    std::function<void(const std::vector<std::wstring>&)> onOrderChanged;
 };
 
 // Apple WWDC25 Liquid Glass bottom desktop drawer + reveal pill.
@@ -40,26 +41,45 @@ public:
     void setConfig(const core::DrawerConfig& cfg);
     void setDarkWallpaperTheme(bool darkWallpaper);
     void setExcludedDesktopNames(std::vector<std::wstring> excludedNames);
+    void setCustomItemOrder(std::vector<std::wstring> orderedIds);
+    void resetCustomItemOrder();
+    const std::vector<std::wstring>& customItemOrder() const noexcept { return customItemOrder_; }
 
     void setStageEmptyContext(bool emptyDesktopNoPopup);
     void setFullscreenHidden(bool hidden);
+    void setVramSleep(bool sleeping);
     void dismissManually();
     void revealFromBottom();
     void requestItemsRefresh();
 
     bool isExpandedOrAnimating() const noexcept;
     bool isSheetVisible() const noexcept;
+    bool isTileDragging() const noexcept { return controller_.isTileDragging() || tilePress_.dragStarted; }
     bool ownsHwnd(HWND hw) const noexcept;
     HWND drawerHwnd() const noexcept { return drawerHwnd_; }
     HWND pillHwnd() const noexcept { return pillHwnd_; }
 
     void syncZOrderBelow(HWND topBarHwnd, HWND topBarPopupHwnd, HWND stripHwnd, HWND flightHwnd);
 
-    // Test hooks for deterministic verification of GPU Liquid Glass & Squircle shading
+    // Test hooks for deterministic verification of GPU Liquid Glass, Squircle shading & drag reorder
     void setTestExternalItems(std::vector<DesktopBridgeRecord> records);
     bool renderSheetToPixelsForTest(PreviewPixels& outPixels);
+    bool injectTestTileDragReorder(int fromIndex, int toIndex);
     const core::DesktopDrawerController& controller() const noexcept { return controller_; }
+    const std::vector<DesktopBridgeRecord>& recordsForTest() const noexcept { return uiBridge_.records(); }
     bool isGpuLiquidGlassActive() const noexcept;
+
+    // Test hook: drive `frames` real scroll animation ticks through the live GPU path and report per-stage timings.
+    struct PerfStats {
+        int frames = 0;
+        int uiRedraws = 0;
+        double uiMsTotal = 0.0;     // renderUiTexture (Direct2D UI raster)
+        double glassMsTotal = 0.0;  // LiquidGlassSurface::render (shader + Present)
+        double tickMsTotal = 0.0;   // whole onAnimTick
+        double tickMsMax = 0.0;
+        int ticksOver16ms = 0;
+    };
+    bool benchmarkScrollForTest(int frames, PerfStats& out);
 
 private:
     static LRESULT CALLBACK drawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -86,7 +106,17 @@ private:
     void renderPillContent(const core::DrawerVisualSnapshot& snap);
     void syncWindowVisibility(const core::DrawerVisualSnapshot& snap);
     void showItemContextMenu(int itemIndex, int screenX, int screenY);
+    void cancelTilePressAndDrag(bool restorePending);
+    void finishTileDrag(bool cancelled);
     double currentClockMs() const noexcept;
+
+    struct PendingTilePress {
+        bool active = false;
+        bool dragStarted = false;
+        int itemIndex = -1;
+        float downLocalX = 0.0f;
+        float downLocalY = 0.0f;
+    };
 
     LiquidGlassSurface glass_;
     GlassDibSurface fallbackSheet_;
@@ -110,8 +140,12 @@ private:
     bool glintDirty_ = false;
     bool drawerPressed_ = false;
     bool pillPressed_ = false;
+    PendingTilePress tilePress_{};
+    bool pendingDeferredDuringDrag_ = false;
+    std::vector<std::wstring> customItemOrder_;
     bool lastSheetShown_ = false;
     bool lastPillShown_ = false;
+    bool vramSleep_ = false;
 
     int winX_ = 0;
     int winY_ = 0;
@@ -134,6 +168,7 @@ private:
     DesktopItemsBridge uiBridge_;
 
     StripFramePacer pacer_;
+    PerfStats* perfProbe_ = nullptr;
     LARGE_INTEGER qpcFreq_{};
     LARGE_INTEGER qpcStart_{};
 

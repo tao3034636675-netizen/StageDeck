@@ -326,7 +326,8 @@ struct TopBarConfig {
     float appNameLeftDipX = 58.0f;    // Section 9.2.2: ~87 px @ 150% DPI
     float rightMarginDip = 12.0f;
     float highUsageThresholdPercent = 85.0f; // Section 9.4: highlight when CPU/MEM/SSD high
-    float darkTextLuminanceThreshold = 0.45f; // Section 9.1: wallpaper luminance -> dark/light text
+    float darkTextLuminanceThreshold = 0.34f; // Section 9.1: per-pixel linear luminance -> dark/light text
+    float darkTextHysteresisHalfBand = 0.04f; // Prevents flicker on animated wallpapers near threshold
     TopBarDisplayMode displayMode = TopBarDisplayMode::AlwaysVisible;
     bool fullscreenImmersive = false;
     bool showLunarCalendar = true;
@@ -347,6 +348,11 @@ public:
 
     // Section 9.1: Wallpaper luminance automatic black/white text selection.
     static float computeRelativeLuminance(uint8_t r, uint8_t g, uint8_t b) noexcept;
+    static float computeLinearLuminanceFromBgraStrip(
+        const uint8_t* bgra,
+        int width,
+        int height,
+        int strideBytes) noexcept;
     static void resolveWallpaperFallbackRgb(
         bool hasSolidBgColor,
         uint32_t solidBgColorRef,
@@ -358,6 +364,7 @@ public:
         uint8_t& outG,
         uint8_t& outB) noexcept;
     void setWallpaperSampleColor(uint8_t r, uint8_t g, uint8_t b);
+    bool setWallpaperLuminance(float linearLuminance, bool useHysteresis = true);
     bool useDarkForeground() const noexcept { return useDarkForeground_; }
 
     // Section 9.2 & 8.7: Focus change immediately replaces left text without animation.

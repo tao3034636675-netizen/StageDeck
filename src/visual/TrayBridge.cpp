@@ -1,6 +1,7 @@
 #include "visual/TrayBridge.h"
 
 #include "common/Logger.h"
+#include "window/SafeCalls.h"
 
 #include <tlhelp32.h>
 #include <shlobj.h>
@@ -804,8 +805,7 @@ bool TrayBridge::activateApp(const TrayAppRecord& app, const ActivateWindowCallb
     std::error_code exeEc;
     if (!app.exePath.empty() && std::filesystem::exists(app.exePath, exeEc) && !exeEc) {
         AllowSetForegroundWindow(app.pid);
-        const HINSTANCE rc = ShellExecuteW(nullptr, L"open", app.exePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return reinterpret_cast<intptr_t>(rc) > 32;
+        return win::safe::shellExecuteDeElevated(app.exePath, {}, {}, L"open", SW_SHOWNORMAL);
     }
     return false;
 }
@@ -828,8 +828,7 @@ bool TrayBridge::tryShowNativeContextMenu(const TrayAppRecord& app) {
 bool TrayBridge::openAppFolder(const TrayAppRecord& app) const {
     if (app.exePath.empty()) return false;
     std::wstring args = L"/select,\"" + app.exePath + L"\"";
-    const HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<intptr_t>(rc) > 32;
+    return win::safe::shellExecuteDeElevated(L"explorer.exe", args, {}, L"open", SW_SHOWNORMAL);
 }
 
 bool TrayBridge::setTaskbarPromoted(const TrayAppRecord& app, bool promoted) {

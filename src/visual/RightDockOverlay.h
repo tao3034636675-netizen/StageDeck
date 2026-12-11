@@ -44,6 +44,7 @@ public:
     bool addOrPromoteShortcut(core::RightPinnedShortcut shortcut);
     void setDragDropHover(bool hovering);
     void setFullscreenHidden(bool hidden);
+    void setVramSleep(bool sleeping);
     bool isEnabled() const noexcept { return controller_.config().enabled; }
     void setDarkWallpaperTheme(bool darkWallpaper);
     void requestFolderRefresh();
@@ -152,6 +153,7 @@ private:
     bool lastFolderShown_ = false;
     bool lastZoomShown_ = false;
     bool lastPreviewShown_ = false;
+    bool vramSleep_ = false;
     core::RightPillHit lastTipPill_ = core::RightPillHit::None;
     int lastTipShortcutIdx_ = -1;
     core::RightWeChatAnimState lastTipWeChatState_ = core::RightWeChatAnimState::Collapsed;

@@ -281,6 +281,26 @@ void runRealRendererShaderTest() {
         testCex("Real StripRenderer counterexample: layerScaleStep 0.14", phase2test::Layers, [](auto& t) { t.layerScaleStep = 0.14f; });
     }
 
+    // 4. GPU TDR / device-loss reinitialization recovery on the same HWND
+    {
+        check(!renderer.isDeviceLost(), "StripRenderer reports healthy device before reset");
+        renderer.shutdown();
+        check(renderer.isDeviceLost() && renderer.device() == nullptr,
+            "StripRenderer reports device lost after shutdown");
+        const bool reinitOk = renderer.reinitialize(host);
+        check(reinitOk && !renderer.isDeviceLost() && renderer.device() != nullptr,
+            "StripRenderer reinitializes cleanly on existing HWND after GPU TDR/reset");
+        if (reinitOk && renderer.device()) {
+            const auto cards = makeGridDrawCards(renderer.device(), layout::kDefaultLayout);
+            PreviewPixels px{};
+            const bool drew = renderer.draw(cards, 1.5f, layout::kDefaultLayout, &px);
+            std::ostringstream rep;
+            const unsigned mask = drew ? phase2test::measureGrid(px, rep) : 0xFFu;
+            check(drew && mask == 0, "Reinitialized StripRenderer draws valid 7-slot grid pixels",
+                "mask=" + std::to_string(mask));
+        }
+    }
+
     DestroyWindow(host);
 }
 

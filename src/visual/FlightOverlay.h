@@ -30,6 +30,8 @@ public:
         float dpiScale,
         bool allowOverlayCaptureForTest = false);
     void stop();
+    bool isDeviceLost() const noexcept;
+    bool rebindDevice(ID3D11Device* sharedDevice, CaptureService* sharedCaptures);
 
     void onDisplayMetricsChanged(RECT monitorRect, float dpiScale);
 
@@ -40,6 +42,8 @@ public:
         HWND topBarHwnd = nullptr,
         HWND topBarPopupHwnd = nullptr);
     void clearAndHide();
+    void suspendGpu() noexcept;
+    bool resumeGpu();
 
     bool isRunning() const noexcept { return hwnd_ != nullptr; }
     bool isShown() const noexcept { return shown_; }
@@ -50,6 +54,7 @@ private:
     struct Impl;
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    bool initGpuForWindow(ID3D11Device* sharedDevice);
 
     HWND hwnd_ = nullptr;
     bool shown_ = false;

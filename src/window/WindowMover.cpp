@@ -125,6 +125,20 @@ void WindowMover::maybeTriggerCrash(CrashInjectionPoint pt) {
     cb(pt);
 }
 
+bool WindowMover::isKnownLayeredRefused(HWND hwnd, uint32_t pid, uint64_t createTime) const noexcept {
+    if (!hwnd || pid == 0 || createTime == 0) return false;
+    const auto it = layeredRefused_.find(hwnd);
+    return it != layeredRefused_.end() &&
+        it->second.pid == pid && it->second.processCreateTime == createTime;
+}
+
+bool WindowMover::isKnownLayeredPaintVerified(HWND hwnd, uint32_t pid, uint64_t createTime) const noexcept {
+    if (!hwnd || pid == 0 || createTime == 0) return false;
+    const auto it = layeredPaintVerified_.find(hwnd);
+    return it != layeredPaintVerified_.end() &&
+        it->second.pid == pid && it->second.processCreateTime == createTime;
+}
+
 HideMethod WindowMover::selectHideMethod(const WindowFlags& flags) noexcept {
     if (flags.elevated || flags.excluded || flags.fullscreenGame || flags.protectedContent || flags.hungSuspected) {
         return HideMethod::None;
@@ -176,17 +190,35 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
     if (wanted == HideMethod::None) return stop(MoveStatus::Excluded, "excluded by flags (elevated/protected/hung/excluded)");
 
     if (const auto it = hidden_.find(hwnd); it != hidden_.end()) {
+        const auto idCheck = safe::checkIdentity(it->second);
         const auto state = safe::classifyOurState(hwnd, it->second);
-        if (safe::checkIdentity(it->second) != safe::IdentityCheck::Gone &&
+        if (idCheck != safe::IdentityCheck::Gone &&
             (safe::hasPendingCall(hwnd) || state == safe::OurState::LayeredFull || state == safe::OurState::Offscreen)) {
             return stop(MoveStatus::Ok, "already hidden");
         }
         // The program showed itself again (what we left on it has to go first), or the handle belongs to someone else.
         const WindowJournalEntry old = it->second;
+        bool strippedLayeredAfterHide = false;
+        if (idCheck == safe::IdentityCheck::Same &&
+            old.hideMethod == HideMethod::LayeredTransparent && !old.wasLayered &&
+            state == safe::OurState::LayeredBitsOnly &&
+            !config_.applyExStyle && !config_.applyAlphaZero) {
+            int64_t exNow = 0;
+            if (safe::readExStyle(hwnd, exNow) && !(exNow & WS_EX_LAYERED)) {
+                strippedLayeredAfterHide = true;
+            }
+        }
         const RestoreResult r = restoreEntry(old, kCallTimeoutMs);
         if (!outcomeClearsEntry(r.outcome)) return stop(MoveStatus::RollbackFailed, "earlier hide not undone: " + r.reason);
         journal_->removeIfSame(old);
         hidden_.erase(hwnd);
+        if (strippedLayeredAfterHide) {
+            layeredPaintVerified_.erase(hwnd);
+            if (layeredRefused_.size() > 512) layeredRefused_.clear();
+            layeredRefused_[hwnd] = LayeredRefusalKey{ old.pid, old.processCreateTime };
+            SD_LOG_INFO("mover", "Window 0x%llX (pid=%u) stripped WS_EX_LAYERED after hide; promoting to OffscreenSharedThumb",
+                static_cast<unsigned long long>(old.hwnd), old.pid);
+        }
     }
 
     if (!IsWindowVisible(hwnd)) return stop(MoveStatus::Excluded, "window is not visible");
@@ -220,10 +252,14 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
     }
 
     // The live state decides, never the (possibly stale) tracker flag: a ULW window must never see
-    // SetLayeredWindowAttributes.
+    // SetLayeredWindowAttributes. Also skip layered hide for windows that previously vetoed WS_EX_LAYERED
+    // in WM_STYLECHANGING (e.g. WPF HwndWrapper with AllowsTransparency=False).
     const bool ulw = entry.isUlw();
-    const bool dock = !ulw && config_.enableChromiumStripDock && flags.isChromium;
-    if (ulw) {
+    const bool useOffscreen = ulw ||
+        (!config_.applyExStyle && !config_.applyAlphaZero &&
+         isKnownLayeredRefused(hwnd, entry.pid, entry.processCreateTime));
+    const bool dock = !useOffscreen && config_.enableChromiumStripDock && flags.isChromium;
+    if (useOffscreen) {
         entry.hideMethod = HideMethod::OffscreenSharedThumb;
         entry.appliedBits = 0;
         const int virtualRight = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -268,8 +304,8 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
             return JournalOp::Ok;
         }
         SD_LOG_WARN("mover", "Record of 0x%llX vanished while hiding; writing it again", static_cast<unsigned long long>(e.hwnd));
-        const JournalOp op = journal_->upsert(e);
-        if (op != JournalOp::Ok) return op;
+        const JournalOp opKeep = journal_->upsert(e);
+        if (opKeep != JournalOp::Ok) return opKeep;
         // Or the rescue came after the change and the window is visible again: then this is no successful hide.
         const auto state = safe::classifyOurState(hwnd, e);
         return state == safe::OurState::LayeredFull || state == safe::OurState::Offscreen ? JournalOp::Ok : JournalOp::Changed;
@@ -279,24 +315,75 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
         return rollback(hwnd, e, MoveStatus::JournalWriteFailed, outReason);
     };
 
-    if (ulw) {
+    const auto performOffscreenHide = [&](WindowJournalEntry& e) -> MoveStatus {
         maybeTriggerCrash(CrashInjectionPoint::AfterStyleBeforeMove);
         bool ok = false;
         DWORD err = 0;
-        const auto st = moveTimed(hwnd, entry.hiddenRect, false, SWP_NOSENDCHANGING, ok, err);
-        if (st != safe::CallStatus::Done) return rollback(hwnd, entry, MoveStatus::MoveFailed, outReason);
+        const auto st = moveTimed(hwnd, e.hiddenRect, false, SWP_NOSENDCHANGING, ok, err);
+        if (st != safe::CallStatus::Done) return rollback(hwnd, e, MoveStatus::MoveFailed, outReason);
         if (!ok) {
             if (outReason) *outReason = errText("off-screen move failed", err);
-            return rollback(hwnd, entry, MoveStatus::MoveFailed, outReason);
+            return rollback(hwnd, e, MoveStatus::MoveFailed, outReason);
         }
         RectPx now{};
         if (!safe::readWindowRect(hwnd, now) || safe::intersectsAnyMonitor(now, safe::enumerateMonitors())) {
             if (outReason) *outReason = "window did not stay off-screen";
-            return rollback(hwnd, entry, MoveStatus::ReadbackMismatchRolledBack, outReason);
+            return rollback(hwnd, e, MoveStatus::ReadbackMismatchRolledBack, outReason);
         }
-        if (const JournalOp keep = keepRecord(entry); keep != JournalOp::Ok) return recordLost(entry, keep);
+        if (!(now == e.hiddenRect)) {
+            e.hiddenRect = now;
+            hidden_[hwnd] = e;
+            if (const JournalOp upd = journal_->upsert(e); upd != JournalOp::Ok) {
+                return recordLost(e, upd);
+            }
+        }
+        if (const JournalOp keep = keepRecord(e); keep != JournalOp::Ok) return recordLost(e, keep);
         return stop(MoveStatus::Ok, "hidden off-screen");
+    };
+
+    if (useOffscreen) {
+        return performOffscreenHide(entry);
     }
+
+    const auto fallbackToOffscreenAfterLayeredVeto = [&](const char* whyTag) -> MoveStatus {
+        int64_t exAfter = 0;
+        if (!safe::readExStyle(hwnd, exAfter)) {
+            if (outReason) *outReason = "extended style unreadable after WS_EX_LAYERED refusal";
+            return rollback(hwnd, entry, MoveStatus::StyleApplyFailed, outReason);
+        }
+        const int64_t stuckBits = exAfter & entry.appliedBits;
+        if (stuckBits != 0) {
+            bool undoOk = false;
+            DWORD undoErr = 0;
+            const auto undoSt = setExStyleTimed(hwnd, exAfter & ~stuckBits, undoOk, undoErr);
+            int64_t exVerify = 0;
+            if (undoSt != safe::CallStatus::Done || !undoOk ||
+                !safe::readExStyle(hwnd, exVerify) || (exVerify & stuckBits) != 0) {
+                if (outReason) *outReason = "failed clearing partial bits after WS_EX_LAYERED refusal";
+                return rollback(hwnd, entry, MoveStatus::StyleApplyFailed, outReason);
+            }
+        }
+        layeredPaintVerified_.erase(hwnd);
+        if (layeredRefused_.size() > 512) layeredRefused_.clear();
+        layeredRefused_[hwnd] = LayeredRefusalKey{ entry.pid, entry.processCreateTime };
+
+        WindowJournalEntry offEntry = entry;
+        offEntry.hideMethod = HideMethod::OffscreenSharedThumb;
+        offEntry.appliedBits = 0;
+        const int virtualRight = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        offEntry.hiddenRect = moved(offEntry.origRect, virtualRight + kOffscreenGapPx - offEntry.origRect.left, 0);
+
+        if (const JournalOp op2 = journal_->upsert(offEntry); op2 != JournalOp::Ok) {
+            journal_->removeIfSame(entry);
+            hidden_.erase(hwnd);
+            return stop(MoveStatus::JournalWriteFailed,
+                "off-screen fallback journal write failed (op=" + std::to_string(static_cast<int>(op2)) + ")");
+        }
+        hidden_[hwnd] = offEntry;
+        SD_LOG_INFO("mover", "Window 0x%llX (pid=%u) %s; using OffscreenSharedThumb",
+            static_cast<unsigned long long>(offEntry.hwnd), offEntry.pid, whyTag);
+        return performOffscreenHide(offEntry);
+    };
 
     // LAYERED + TRANSPARENT, then alpha 0.
     int64_t ex = 0;
@@ -318,6 +405,15 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
             if (outReason) *outReason = errText("applying the extended style failed", err);
             return rollback(hwnd, entry, MoveStatus::StyleApplyFailed, outReason);
         }
+        // Detect windows that actively strip WS_EX_LAYERED in WM_STYLECHANGING (e.g. WPF HwndWrapper with
+        // AllowsTransparency=False). Cleanly clear any partial bits that stuck (such as WS_EX_TRANSPARENT),
+        // cache this window's refusal, and switch atomically to journaled OffscreenSharedThumb hiding.
+        if (!config_.applyAlphaZero && !entry.wasLayered) {
+            int64_t exAfter = 0;
+            if (safe::readExStyle(hwnd, exAfter) && !(exAfter & WS_EX_LAYERED)) {
+                return fallbackToOffscreenAfterLayeredVeto("vetoed WS_EX_LAYERED in WM_STYLECHANGING");
+            }
+        }
     }
 
     bool alphaOk = false;
@@ -338,6 +434,30 @@ MoveStatus WindowMover::hideSingle(HWND hwnd, uint32_t expectedPid, const Window
     if (!safe::looksHiddenByUs(hwnd)) {
         if (outReason) *outReason = "style readback mismatch";
         return rollback(hwnd, entry, MoveStatus::ReadbackMismatchRolledBack, outReason);
+    }
+    // Probe once per window with a tiny 1x1 WM_PAINT so frameworks (e.g. Qt6 FramelessWindowHint /
+    // qframelesswindow / qfluentwidgets) that accept WS_EX_LAYERED in SetWindowLongPtrW but strip it on the
+    // first backing-store flush are promoted immediately to OffscreenSharedThumb without leaving WS_EX_TRANSPARENT.
+    if (!config_.applyExStyle && !config_.applyAlphaZero && !entry.wasLayered &&
+        !isKnownLayeredPaintVerified(hwnd, entry.pid, entry.processCreateTime)) {
+        const RECT tinyRc{ 0, 0, 1, 1 };
+        InvalidateRect(hwnd, &tinyRc, FALSE);
+        DWORD_PTR paintIgnored = 0;
+        constexpr DWORD kPaintProbeTimeoutMs = 80;
+        const bool paintDone = SendMessageTimeoutW(
+            hwnd, WM_PAINT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, kPaintProbeTimeoutMs, &paintIgnored) != 0;
+        if (!safe::looksHiddenByUs(hwnd)) {
+            int64_t exAfterPaint = 0;
+            if (safe::readExStyle(hwnd, exAfterPaint) && !(exAfterPaint & WS_EX_LAYERED)) {
+                return fallbackToOffscreenAfterLayeredVeto("stripped WS_EX_LAYERED during WM_PAINT");
+            }
+            if (outReason) *outReason = "layered alpha lost during WM_PAINT";
+            return rollback(hwnd, entry, MoveStatus::ReadbackMismatchRolledBack, outReason);
+        }
+        if (paintDone) {
+            if (layeredPaintVerified_.size() > 512) layeredPaintVerified_.clear();
+            layeredPaintVerified_[hwnd] = LayeredRefusalKey{ entry.pid, entry.processCreateTime };
+        }
     }
     if (const JournalOp keep = keepRecord(entry); keep != JournalOp::Ok) return recordLost(entry, keep);
     maybeTriggerCrash(CrashInjectionPoint::AfterStyleBeforeMove);

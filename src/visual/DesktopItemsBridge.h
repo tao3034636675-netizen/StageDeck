@@ -39,6 +39,8 @@ public:
     // Scans target directories & updates cached items/icons. Returns true if item list changed.
     bool refresh();
     void applyExternalSnapshot(std::vector<DesktopBridgeRecord> records);
+    bool moveRecord(int fromIndex, int toIndex);
+    static void applyCustomOrder(std::vector<DesktopBridgeRecord>& records, const std::vector<std::wstring>& orderedIds);
 
     const std::vector<DesktopBridgeRecord>& records() const noexcept { return records_; }
     std::vector<core::DesktopDrawerItem> coreItems() const;

@@ -62,6 +62,7 @@ struct AppSettings {
     bool autoPauseBackgroundMedia = false;
     DesktopIconsMode desktopIconsMode = DesktopIconsMode::Auto;
     bool desktopDrawerOnEmptyStage = true;
+    std::vector<std::wstring> desktopDrawerItemOrder;
     bool rightQuickDockEnabled = true;
     std::wstring rightQuickFolderName = L"隔空传送";
     std::vector<core::RightPinnedShortcut> rightPinnedShortcuts;

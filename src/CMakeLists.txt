@@ -1,6 +1,7 @@
 add_library(StageDeckCore STATIC
     common/AppSettings.cpp
     common/Logger.cpp
+    common/PerfDiag.cpp
     common/Utf8.cpp
     core/DragController.cpp
     core/FlightController.cpp
@@ -27,6 +28,7 @@ target_link_libraries(StageDeckCore PUBLIC
     user32
     gdi32
     ole32
+    oleaut32
     shell32
     propsys
     psapi

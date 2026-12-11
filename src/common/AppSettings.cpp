@@ -442,6 +442,7 @@ bool serializeSettingsJson(const AppSettings& sIn, std::string& outUtf8) {
     putBool("autoPauseBackgroundMedia", s.autoPauseBackgroundMedia);
     putInt("desktopIconsMode", static_cast<int>(s.desktopIconsMode));
     putBool("desktopDrawerOnEmptyStage", s.desktopDrawerOnEmptyStage);
+    putWArr("desktopDrawerItemOrder", s.desktopDrawerItemOrder);
     putBool("rightQuickDockEnabled", s.rightQuickDockEnabled);
     putWStr("rightQuickFolderName", s.rightQuickFolderName);
     putBool("disableSnapDuringDrag", s.disableSnapDuringDrag);
@@ -537,6 +538,7 @@ bool deserializeSettingsJson(const std::string& utf8, AppSettings& out, std::str
     getBool("autoPauseBackgroundMedia", s.autoPauseBackgroundMedia);
     getInt("desktopIconsMode", s.desktopIconsMode);
     getBool("desktopDrawerOnEmptyStage", s.desktopDrawerOnEmptyStage);
+    getWArr("desktopDrawerItemOrder", s.desktopDrawerItemOrder);
     getBool("rightQuickDockEnabled", s.rightQuickDockEnabled);
     getWStr("rightQuickFolderName", s.rightQuickFolderName);
     if (s.rightQuickFolderName.empty()) s.rightQuickFolderName = L"隔空传送";

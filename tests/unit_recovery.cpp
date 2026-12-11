@@ -7,6 +7,7 @@
 #include "window/RescueService.h"
 #include "window/SafeCalls.h"
 #include "window/WindowMover.h"
+#include "window/WindowTracker.h"
 
 #include <windows.h>
 
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -153,6 +155,8 @@ WindowJournalEntry fakeEntry(int i) {
 constexpr UINT kMsgInvoke = WM_APP + 1;
 constexpr UINT kMsgHang = WM_APP + 2;
 std::atomic<int> g_hangsStarted{ 0 };
+std::atomic<int> g_stripLayeredCalls{ 0 };
+std::atomic<int> g_stripLayeredOnPaintCalls{ 0 };
 
 LRESULT CALLBACK testProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == kMsgInvoke) {
@@ -167,8 +171,40 @@ LRESULT CALLBACK testProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// Reproduces WPF HwndWrapper (AllowsTransparency=False) which strips WS_EX_LAYERED in WM_STYLECHANGING.
+LRESULT CALLBACK stripLayeredProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_STYLECHANGING && w == static_cast<WPARAM>(GWL_EXSTYLE) && l != 0) {
+        auto* ss = reinterpret_cast<STYLESTRUCT*>(l);
+        if ((ss->styleNew & WS_EX_LAYERED) != 0) {
+            ++g_stripLayeredCalls;
+            ss->styleNew &= ~WS_EX_LAYERED;
+        }
+        return 0;
+    }
+    return testProc(h, m, w, l);
+}
+
+// Reproduces Qt6 FramelessWindowHint / qframelesswindow / qfluentwidgets which accepts WS_EX_LAYERED in
+// SetWindowLongPtrW, then strips WS_EX_LAYERED during WM_PAINT backing-store flush while leaving WS_EX_TRANSPARENT.
+LRESULT CALLBACK stripLayeredOnPaintProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        BeginPaint(h, &ps);
+        const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if ((ex & WS_EX_LAYERED) != 0) {
+            ++g_stripLayeredOnPaintCalls;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return testProc(h, m, w, l);
+}
+
 constexpr wchar_t kClass[] = L"SdUnit Recovery%类";
 constexpr wchar_t kClassB[] = L"SdUnitRecoveryB";
+constexpr wchar_t kClassStripLayered[] = L"HwndWrapper[SdUnitStripLayered;;fake]";
+constexpr wchar_t kClassStripLayeredOnPaint[] = L"Qt691QWindowIcon_SdUnitStripPaint";
 
 // A thread that owns windows and pumps messages, like a foreign program does.
 class UiThread {
@@ -181,6 +217,20 @@ public:
                 wc.lpfnWndProc = testProc;
                 wc.hInstance = GetModuleHandleW(nullptr);
                 wc.lpszClassName = name;
+                RegisterClassW(&wc);
+            }
+            {
+                WNDCLASSW wc{};
+                wc.lpfnWndProc = stripLayeredProc;
+                wc.hInstance = GetModuleHandleW(nullptr);
+                wc.lpszClassName = kClassStripLayered;
+                RegisterClassW(&wc);
+            }
+            {
+                WNDCLASSW wc{};
+                wc.lpfnWndProc = stripLayeredOnPaintProc;
+                wc.hInstance = GetModuleHandleW(nullptr);
+                wc.lpszClassName = kClassStripLayeredOnPaint;
                 RegisterClassW(&wc);
             }
             ctl_ = CreateWindowExW(0, kClassB, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -2062,7 +2112,165 @@ void tConcurrentRestore() { // B5: main process and watchdog restoring the same 
     EXPECT(!exists(path));
 }
 
+void tLayeredRefusedOffscreenFallback() {
+    if (!haveMonitor()) {
+        unverified("no monitor");
+        return;
+    }
+    const auto path = newJournalPath();
+    auto w = makeWin(Kind::Normal, onscreenPoint(), nullptr, nullptr, kClassStripLayered);
+    const Snap before = snap(w->hwnd);
+    EXPECT((before.ex & WS_EX_LAYERED) == 0 && (before.ex & WS_EX_TRANSPARENT) == 0);
+
+    g_stripLayeredCalls.store(0);
+    WindowMover m(moverConfig(path));
+    std::string why;
+    // First hide: target strips WS_EX_LAYERED in WM_STYLECHANGING -> must clean up WS_EX_TRANSPARENT
+    // and fall back atomically to journaled OffscreenSharedThumb.
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    EXPECT(g_stripLayeredCalls.load() >= 1);
+    EXPECT(m.isHidden(w->hwnd) && m.hiddenCount() == 1);
+    const Snap during = snap(w->hwnd);
+    EXPECT(during.ex == before.ex);
+    EXPECT(!safe::intersectsAnyMonitor(during.rect, safe::enumerateMonitors()));
+    const auto disk = readJournalFile(path);
+    EXPECT(disk.status == JournalStatus::Ok && disk.entries.size() == 1);
+    if (disk.entries.size() == 1) {
+        EXPECT(disk.entries[0].hideMethod == HideMethod::OffscreenSharedThumb);
+        EXPECT(disk.entries[0].appliedBits == 0);
+        EXPECT(disk.entries[0].origRect == before.rect);
+    }
+
+    // Normal restore returns pixel-for-pixel to original position & exStyle.
+    EXPECT(m.restoreWindow(w->hwnd) == MoveStatus::Ok);
+    EXPECT(m.hiddenCount() == 0 && !exists(path));
+    EXPECT(snap(w->hwnd) == before);
+
+    // Second hide: cached layered refusal skips WS_EX_LAYERED attempt entirely (zero WM_STYLECHANGING calls).
+    const int callsBeforeSecond = g_stripLayeredCalls.load();
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    EXPECT(g_stripLayeredCalls.load() == callsBeforeSecond);
+    EXPECT(!safe::intersectsAnyMonitor(snap(w->hwnd).rect, safe::enumerateMonitors()));
+
+    // Watchdog / disk-only crash recovery also restores it cleanly.
+    const auto rec = JournalStore(path, noSnap()).recoverAll();
+    EXPECT(rec.restored == 1 && rec.journalDeleted);
+    EXPECT(snap(w->hwnd) == before);
+}
+
+void tLayeredStrippedOnPaintOffscreenFallback() {
+    if (!haveMonitor()) {
+        unverified("no monitor");
+        return;
+    }
+    const auto path = newJournalPath();
+    auto w = makeWin(Kind::Normal, onscreenPoint(), nullptr, nullptr, kClassStripLayeredOnPaint);
+    const Snap before = snap(w->hwnd);
+    EXPECT((before.ex & WS_EX_LAYERED) == 0 && (before.ex & WS_EX_TRANSPARENT) == 0);
+
+    g_stripLayeredOnPaintCalls.store(0);
+    WindowMover m(moverConfig(path));
+    std::string why;
+    // First hide: target accepts WS_EX_LAYERED + LWA_ALPHA=0, then strips WS_EX_LAYERED during WM_PAINT
+    // (like Qt6 FramelessWindowHint / qfluentwidgets). Mover must detect via 1x1 paint probe, clear stuck
+    // WS_EX_TRANSPARENT, cache layered refusal, and fall back atomically to OffscreenSharedThumb.
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    EXPECT(g_stripLayeredOnPaintCalls.load() >= 1);
+    EXPECT(m.isHidden(w->hwnd) && m.hiddenCount() == 1);
+    const Snap during = snap(w->hwnd);
+    EXPECT(during.ex == before.ex);
+    EXPECT(!safe::intersectsAnyMonitor(during.rect, safe::enumerateMonitors()));
+    const auto disk = readJournalFile(path);
+    EXPECT(disk.status == JournalStatus::Ok && disk.entries.size() == 1);
+    if (disk.entries.size() == 1) {
+        EXPECT(disk.entries[0].hideMethod == HideMethod::OffscreenSharedThumb);
+        EXPECT(disk.entries[0].appliedBits == 0);
+        EXPECT(disk.entries[0].origRect == before.rect);
+    }
+
+    EXPECT(m.restoreWindow(w->hwnd) == MoveStatus::Ok);
+    EXPECT(m.hiddenCount() == 0 && !exists(path));
+    EXPECT(snap(w->hwnd) == before);
+
+    // Second hide: cached layered refusal skips WS_EX_LAYERED + WM_PAINT probe completely.
+    const int callsBeforeSecond = g_stripLayeredOnPaintCalls.load();
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    EXPECT(g_stripLayeredOnPaintCalls.load() == callsBeforeSecond);
+    EXPECT(!safe::intersectsAnyMonitor(snap(w->hwnd).rect, safe::enumerateMonitors()));
+
+    // Disk-only Watchdog recovery restores pixel-for-pixel.
+    const auto rec = JournalStore(path, noSnap()).recoverAll();
+    EXPECT(rec.restored == 1 && rec.journalDeleted);
+    EXPECT(snap(w->hwnd) == before);
+}
+
+void tLayeredStrippedDelayedRehidePromotesOffscreen() {
+    if (!haveMonitor()) {
+        unverified("no monitor");
+        return;
+    }
+    const auto path = newJournalPath();
+    auto w = makeWin(Kind::Normal, onscreenPoint());
+    const Snap before = snap(w->hwnd);
+    WindowMover m(moverConfig(path));
+    std::string why;
+
+    // Initial hide succeeds with LayeredTransparent and passes the 1x1 paint probe.
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    const auto* firstEntry = m.findHidden(w->hwnd);
+    EXPECT(firstEntry && firstEntry->hideMethod == HideMethod::LayeredTransparent);
+    EXPECT(safe::looksHiddenByUs(w->hwnd));
+
+    // Simulate an app stripping WS_EX_LAYERED asynchronously later (leaving WS_EX_TRANSPARENT stuck).
+    ui().invoke([&] {
+        const LONG_PTR exNow = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, exNow & ~WS_EX_LAYERED);
+    });
+    EXPECT(!safe::looksHiddenByUs(w->hwnd));
+    EXPECT((GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
+
+    // Self-healing re-hide clears stuck WS_EX_TRANSPARENT, records layered refusal, and promotes to OffscreenSharedThumb.
+    EXPECT(m.hideWindow(itemFor(w->hwnd), &why) == MoveStatus::Ok);
+    const auto* promotedEntry = m.findHidden(w->hwnd);
+    EXPECT(promotedEntry && promotedEntry->hideMethod == HideMethod::OffscreenSharedThumb);
+    const Snap promotedSnap = snap(w->hwnd);
+    EXPECT(promotedSnap.ex == before.ex);
+    EXPECT(!safe::intersectsAnyMonitor(promotedSnap.rect, safe::enumerateMonitors()));
+
+    EXPECT(m.restoreWindow(w->hwnd) == MoveStatus::Ok);
+    EXPECT(snap(w->hwnd) == before);
+    EXPECT(!exists(path));
+}
+
 } // namespace
+
+void tDeElevatedLaunchGuards() {
+    EXPECT(!win::safe::shellExecuteDeElevated(L""));
+    EXPECT(!win::safe::shellExecuteDeElevated(L"C:\\StageDeck_NoSuchPath_9f3a\\missing.exe"));
+
+    // When this test runner is elevated (High integrity), verify via Explorer COM (which works even from
+    // non-interactive desktops) that shellExecuteDeElevated spawns a Medium-integrity (S-1-16-8192) child
+    // instead of inheriting High (S-1-16-12288).
+    if (win::WindowTracker::isCurrentProcessElevated()) {
+        const std::filesystem::path probeOut = tempRoot() / L"deelev_whoami.txt";
+        std::error_code ec;
+        std::filesystem::create_directories(tempRoot(), ec);
+        std::filesystem::remove(probeOut, ec);
+        const std::wstring args = L"/c whoami /groups > \"" + probeOut.wstring() + L"\"";
+        EXPECT(win::safe::shellExecuteDeElevated(L"cmd.exe", args, {}, L"open", SW_HIDE));
+        std::string content;
+        for (int i = 0; i < 40; ++i) {
+            Sleep(100);
+            std::ifstream ifs(probeOut, std::ios::binary);
+            if (ifs) {
+                content.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (content.find("S-1-16-") != std::string::npos) break;
+            }
+        }
+        EXPECT(content.find("S-1-16-8192") != std::string::npos);
+        EXPECT(content.find("S-1-16-12288") == std::string::npos);
+    }
+}
 
 int runRecoveryUnitTests() {
     g_fail = g_pass = g_unverified = 0;
@@ -2105,6 +2313,10 @@ int runRecoveryUnitTests() {
         { "startup recovery blocks hides until verified", tStartupRecoveryBlock },
         { "runWithTimeout", tTimedCalls },
         { "concurrent recovery [B5]", tConcurrentRestore },
+        { "WPF/WM_STYLECHANGING layered refusal falls back to OffscreenSharedThumb", tLayeredRefusedOffscreenFallback },
+        { "Qt6/WM_PAINT layered stripping falls back to OffscreenSharedThumb", tLayeredStrippedOnPaintOffscreenFallback },
+        { "Delayed async WS_EX_LAYERED stripping promotes to OffscreenSharedThumb", tLayeredStrippedDelayedRehidePromotesOffscreen },
+        { "De-elevated shell launch via Explorer produces Medium child", tDeElevatedLaunchGuards },
     };
     for (const auto& [name, fn] : tests) {
         g_test = name;

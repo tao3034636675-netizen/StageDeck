@@ -747,11 +747,12 @@ void runDragVerificationSuite(const fs::path& testExe, const fs::path& selfExe, 
         const GroupId gidHc = static_cast<GroupId>(
             SendMessageW(mainHwnd, kMsgTestFlightQuery, 13, reinterpret_cast<LPARAM>(hc.hwnd)));
 
-        // Pulling inside strip and releasing cancels cleanly without pulling hc onto stage
+        // Pulling inside empty strip space and releasing cancels cleanly without pulling hc onto stage
+        const int emptyStripY = std::max(12, static_cast<int>(expectedSlotGeom.top0 * 0.35f));
         const bool pullStartCancel = SendMessageW(mainHwnd, kMsgTestStripPull, 1, static_cast<LPARAM>(gidHc)) == 1;
         const LRESULT phaseInDrag = SendMessageW(mainHwnd, kMsgTestStripPull, 5, 0);
-        SendMessageW(mainHwnd, kMsgTestStripPull, 2, MAKELPARAM(220, 400));
-        const bool pullRet = SendMessageW(mainHwnd, kMsgTestStripPull, 3, MAKELPARAM(220, 400)) == 1;
+        SendMessageW(mainHwnd, kMsgTestStripPull, 2, MAKELPARAM(220, emptyStripY));
+        const bool pullRet = SendMessageW(mainHwnd, kMsgTestStripPull, 3, MAKELPARAM(220, emptyStripY)) == 1;
         waitSettledFlightAndDrag(mainHwnd, 2500.0);
         const bool hcStillStowed = looksOffscreenOrHidden(hc.hwnd);
 
@@ -781,6 +782,79 @@ void runDragVerificationSuite(const fs::path& testExe, const fs::path& selfExe, 
             " stageMatch=" + std::to_string((stageAfterPull == gidHb && hcGroupAfterPull == gidHb) ? 1 : 0) +
             " size=" + std::to_string(stageSizeAfterPull) +
             " bothVisible=" + std::to_string(bothVisible ? 1 : 0));
+    }
+
+    // 7. Direct strip-to-strip card drag merges two stowed strip cards into one stacked group (without opening stage)
+    {
+        // Split hc to strip Slot 0, then stow hb to strip Slot 0 -> two separate strip cards: Slot 0 = hb, Slot 1 = hc.
+        SendMessageW(mainHwnd, kMsgTestDragBegin, MAKELPARAM(1000, 280), reinterpret_cast<LPARAM>(hc.hwnd));
+        SendMessageW(mainHwnd, kMsgTestDragMove, 180, 10);
+        waitSleep(80.0);
+        SendMessageW(mainHwnd, kMsgTestDragEnd, 180, 10);
+        waitSettledFlightAndDrag(mainHwnd, 2500.0);
+
+        SendMessageW(mainHwnd, kMsgTestDragBegin, MAKELPARAM(1000, 280), reinterpret_cast<LPARAM>(hb.hwnd));
+        SendMessageW(mainHwnd, kMsgTestDragMove, 180, 10);
+        waitSleep(80.0);
+        SendMessageW(mainHwnd, kMsgTestDragEnd, 180, 10);
+        waitSettledFlightAndDrag(mainHwnd, 2500.0);
+
+        const GroupId gidHbStrip = static_cast<GroupId>(
+            SendMessageW(mainHwnd, kMsgTestFlightQuery, 13, reinterpret_cast<LPARAM>(hb.hwnd)));
+        const GroupId gidHcStrip = static_cast<GroupId>(
+            SendMessageW(mainHwnd, kMsgTestFlightQuery, 13, reinterpret_cast<LPARAM>(hc.hwnd)));
+        const LRESULT stripCountBefore = SendMessageW(mainHwnd, kMsgTestFlightQuery, 8, 0);
+
+        const int slotX = static_cast<int>(SendMessageW(mainHwnd, kMsgTestDragQuery, 15, 0));
+        const int slot0Y = static_cast<int>(SendMessageW(mainHwnd, kMsgTestDragQuery, 13, 0));
+        const int slot1Y = static_cast<int>(SendMessageW(mainHwnd, kMsgTestDragQuery, 13, 1));
+
+        // Begin dragging Slot 1 (hc) inside strip; hovering its own vacated slot must NOT mark a merge target.
+        const bool dragStartOk = SendMessageW(mainHwnd, kMsgTestStripPull, 1, static_cast<LPARAM>(gidHcStrip)) == 1;
+        SendMessageW(mainHwnd, kMsgTestStripPull, 2, MAKELPARAM(slotX, slot1Y));
+        waitSleep(180.0);
+        const GroupId selfHoverTarget = static_cast<GroupId>(SendMessageW(mainHwnd, kMsgTestDragQuery, 14, 0));
+
+        // Drag Slot 1 (hc) directly vertically onto Slot 0 (hb) -> merge target latches to gidHbStrip.
+        SendMessageW(mainHwnd, kMsgTestStripPull, 2, MAKELPARAM(slotX, slot0Y));
+        const bool mergeTargetLatched = waitUntil(1200.0, [&]() {
+            SendMessageW(mainHwnd, kMsgTestStripPull, 2, MAKELPARAM(slotX, slot0Y));
+            return static_cast<GroupId>(SendMessageW(mainHwnd, kMsgTestDragQuery, 14, 0)) == gidHbStrip;
+        });
+
+        const bool mergeDropOk = SendMessageW(mainHwnd, kMsgTestStripPull, 3, MAKELPARAM(slotX, slot0Y)) == 1;
+        const bool mergeSettled = waitSettledFlightAndDrag(mainHwnd, 2500.0);
+
+        const GroupId hbGroupAfter = static_cast<GroupId>(
+            SendMessageW(mainHwnd, kMsgTestFlightQuery, 13, reinterpret_cast<LPARAM>(hb.hwnd)));
+        const GroupId hcGroupAfter = static_cast<GroupId>(
+            SendMessageW(mainHwnd, kMsgTestFlightQuery, 13, reinterpret_cast<LPARAM>(hc.hwnd)));
+        const LRESULT mergedGroupSize = SendMessageW(mainHwnd, kMsgTestDragQuery, 11, static_cast<LPARAM>(gidHbStrip));
+        const LRESULT stripCountAfter = SendMessageW(mainHwnd, kMsgTestFlightQuery, 8, 0);
+        const LRESULT stageAfterMerge = SendMessageW(mainHwnd, kMsgTestFlightQuery, 7, 0);
+        const bool bothStayedStowed = looksOffscreenOrHidden(hb.hwnd) && looksOffscreenOrHidden(hc.hwnd);
+
+        // Click the merged strip card -> both hb and hc appear together on stage cleanly.
+        grantForegroundToApp(mainHwnd, helpers);
+        SendMessageW(mainHwnd, kMsgTestClickGroup, static_cast<WPARAM>(gidHbStrip), 0);
+        const bool openSettled = waitSettledFlightAndDrag(mainHwnd, 2500.0);
+        const bool bothVisibleOnStage = !looksOffscreenOrHidden(hb.hwnd) && !looksOffscreenOrHidden(hc.hwnd);
+
+        recordBool("PH5.7 Direct strip-to-strip card drag merges two strip cards into one stacked group",
+            stripCountBefore == 2 && gidHbStrip != 0 && gidHcStrip != 0 && gidHbStrip != gidHcStrip &&
+            dragStartOk && selfHoverTarget == 0 && mergeTargetLatched && mergeDropOk && mergeSettled &&
+            hbGroupAfter == gidHbStrip && hcGroupAfter == gidHbStrip && mergedGroupSize == 2 &&
+            stripCountAfter == 1 && stageAfterMerge == 0 && bothStayedStowed &&
+            openSettled && bothVisibleOnStage,
+            "before=" + std::to_string(stripCountBefore) +
+            " selfTgt=" + std::to_string(selfHoverTarget) +
+            " latched=" + std::to_string(mergeTargetLatched ? 1 : 0) +
+            " drop=" + std::to_string(mergeDropOk ? 1 : 0) +
+            " size=" + std::to_string(mergedGroupSize) +
+            " after=" + std::to_string(stripCountAfter) +
+            " stage=" + std::to_string(stageAfterMerge) +
+            " stowed=" + std::to_string(bothStayedStowed ? 1 : 0) +
+            " bothVis=" + std::to_string(bothVisibleOnStage ? 1 : 0));
     }
 
     closeAppCleanly(app, mainHwnd);

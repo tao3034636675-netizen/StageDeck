@@ -1,4 +1,5 @@
 #include "visual/DesktopItemsBridge.h"
+#include "window/SafeCalls.h"
 
 #include <commctrl.h>
 #include <commoncontrols.h>
@@ -468,6 +469,41 @@ void DesktopItemsBridge::applyExternalSnapshot(std::vector<DesktopBridgeRecord> 
     records_ = std::move(records);
 }
 
+bool DesktopItemsBridge::moveRecord(int fromIndex, int toIndex) {
+    const int n = static_cast<int>(records_.size());
+    if (fromIndex == toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= n || toIndex >= n) {
+        return false;
+    }
+    if (fromIndex < toIndex) {
+        std::rotate(records_.begin() + fromIndex, records_.begin() + fromIndex + 1, records_.begin() + toIndex + 1);
+    } else {
+        std::rotate(records_.begin() + toIndex, records_.begin() + fromIndex, records_.begin() + fromIndex + 1);
+    }
+    return true;
+}
+
+void DesktopItemsBridge::applyCustomOrder(
+    std::vector<DesktopBridgeRecord>& records,
+    const std::vector<std::wstring>& orderedIds) {
+    if (records.size() <= 1 || orderedIds.empty()) return;
+    std::unordered_map<std::wstring, size_t> rankMap;
+    rankMap.reserve(orderedIds.size());
+    for (size_t i = 0; i < orderedIds.size(); ++i) {
+        if (!orderedIds[i].empty()) {
+            rankMap.try_emplace(toLowerCopy(orderedIds[i]), i);
+        }
+    }
+    if (rankMap.empty()) return;
+    constexpr size_t kUnorderedRank = ~static_cast<size_t>(0);
+    auto rankOf = [&](const DesktopBridgeRecord& r) -> size_t {
+        auto it = rankMap.find(toLowerCopy(r.item.id));
+        return (it != rankMap.end()) ? it->second : kUnorderedRank;
+    };
+    std::stable_sort(records.begin(), records.end(), [&](const DesktopBridgeRecord& a, const DesktopBridgeRecord& b) {
+        return rankOf(a) < rankOf(b);
+    });
+}
+
 std::vector<core::DesktopDrawerItem> DesktopItemsBridge::coreItems() const {
     std::vector<core::DesktopDrawerItem> out;
     out.reserve(records_.size());
@@ -486,17 +522,10 @@ std::shared_ptr<const PreviewPixels> DesktopItemsBridge::extractIconForPath(cons
 
 bool DesktopItemsBridge::openItem(const core::DesktopDrawerItem& item) {
     if (item.parsingPath.empty()) return false;
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"open";
-    sei.lpFile = item.parsingPath.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (ShellExecuteExW(&sei)) return true;
+    if (win::safe::shellExecuteDeElevated(item.parsingPath, {}, {}, L"open", SW_SHOWNORMAL)) return true;
 
     // Some shell links work better with default nullptr verb.
-    sei.lpVerb = nullptr;
-    return ShellExecuteExW(&sei) != FALSE;
+    return win::safe::shellExecuteDeElevated(item.parsingPath, {}, {}, nullptr, SW_SHOWNORMAL);
 }
 
 bool DesktopItemsBridge::revealInExplorer(const core::DesktopDrawerItem& item) {
@@ -515,12 +544,7 @@ bool DesktopItemsBridge::openDesktopFolder() {
 
 bool DesktopItemsBridge::openDirectoryPath(const std::wstring& dirPath) {
     if (dirPath.empty()) return false;
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.lpVerb = L"open";
-    sei.lpFile = dirPath.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei) != FALSE;
+    return win::safe::shellExecuteDeElevated(dirPath, {}, {}, L"open", SW_SHOWNORMAL);
 }
 
 std::wstring DesktopItemsBridge::resolveDesktopSubfolder(const std::wstring& folderName) {

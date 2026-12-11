@@ -165,10 +165,27 @@ float4 PSMain(Vertex v) : SV_TARGET {
     float4 shadowCol = float4(0.0, 0.0, 0.0, 0.0);
     if (cov < 0.999) {
         float outDist = max(sdf, 0.0);
-        float shadowOffsetDist = max(sdAppleSquircle(p - float2(0.0, 6.0 * dpiScale), halfSize, cornerRadPx, smoothRatio, squircleExp), 0.0);
-        float shBroad = exp(-shadowOffsetDist / max(15.0 * dpiScale, 2.0)) * 0.24;
-        float shTight = exp(-outDist / max(4.5 * dpiScale, 1.0)) * 0.22;
-        float shadowA = saturate((shBroad + shTight) * (1.0 - cov) * opacity);
+        // Compact-support Squircle elevation shadow: decays cleanly to exact 0.0 well inside the
+        // 22 DIP canvas margin so rectangular HWND bounds never clip a visible dark square halo.
+        float tightRad = max(5.5 * dpiScale, 1.5);
+        float tTight = saturate(1.0 - outDist / tightRad);
+        float shTight = tTight * tTight * tTight * 0.11;
+
+        float shadowOffsetDist = max(
+            sdAppleSquircle(p - float2(0.0, 2.5 * dpiScale), halfSize, cornerRadPx, smoothRatio, squircleExp),
+            0.0);
+        float broadRad = max(14.0 * dpiScale, 3.0);
+        float u = saturate(shadowOffsetDist / broadRad);
+        float wBroad = 1.0 - u;
+        wBroad = wBroad * wBroad * wBroad;
+        float shBroad = exp(-u * u * 3.6) * wBroad * 0.085;
+
+        // Defense-in-depth edge feather guaranteeing 0.000 alpha along all 4 canvas borders.
+        float edgeDistPx = min(min(v.posPx.x, canvasPx.x - v.posPx.x),
+                               min(v.posPx.y, canvasPx.y - v.posPx.y));
+        float edgeFade = smoothstep(0.0, max(4.0 * dpiScale, 3.0), edgeDistPx);
+
+        float shadowA = saturate((shBroad + shTight) * (1.0 - cov) * opacity * edgeFade);
         shadowCol = float4(0.0, 0.0, 0.0, shadowA);
     }
 
@@ -215,27 +232,46 @@ float4 PSMain(Vertex v) : SV_TARGET {
 
     float3 refrBg = float3(0.10, 0.12, 0.16);
     if (hasBgTex > 0.5) {
-        float disp = 0.07 + 0.25 * ((tBevel > 1e-4) ? safePow(tBevel, 1.45) : 0.0);
+        float disp = 0.08 + 0.30 * ((tBevel > 1e-4) ? safePow(tBevel, 1.40) : 0.0);
         float2 invCanvas = 1.0 / canvasPx;
         float2 uvR = clamp((v.posPx + bendPx * (1.0 + disp)) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
         float2 uvG = clamp((v.posPx + bendPx) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
         float2 uvB = clamp((v.posPx + bendPx * (1.0 - disp)) * invCanvas, bgValidUvBounds.xy, bgValidUvBounds.zw);
-        refrBg.r = bgTex.SampleLevel(linClamp, uvR, 0.0).r;
-        refrBg.g = bgTex.SampleLevel(linClamp, uvG, 0.0).g;
-        refrBg.b = bgTex.SampleLevel(linClamp, uvB, 0.0).b;
+        float3 refrSharp = float3(
+            bgTex.SampleLevel(linClamp, uvR, 0.0).r,
+            bgTex.SampleLevel(linClamp, uvG, 0.0).g,
+            bgTex.SampleLevel(linClamp, uvB, 0.0).b);
+
+        // True Apple WWDC25 optical clear Liquid Glass: crystal-clear refracted image with whisper-thin micro-softening
+        // in the interior only (never opaque milky blur) + full sharp chromatic refraction along the sculpted bevel rim.
+        float microPx = 1.5 * dpiScale;
+        float2 rMicro = float2(microPx, microPx) * invCanvas;
+        float3 microSoft = refrSharp * 0.52;
+        microSoft += bgTex.SampleLevel(linClamp, clamp(uvG + float2( rMicro.x,  rMicro.y), bgValidUvBounds.xy, bgValidUvBounds.zw), 0.0).rgb * 0.12;
+        microSoft += bgTex.SampleLevel(linClamp, clamp(uvG + float2(-rMicro.x,  rMicro.y), bgValidUvBounds.xy, bgValidUvBounds.zw), 0.0).rgb * 0.12;
+        microSoft += bgTex.SampleLevel(linClamp, clamp(uvG + float2( rMicro.x, -rMicro.y), bgValidUvBounds.xy, bgValidUvBounds.zw), 0.0).rgb * 0.12;
+        microSoft += bgTex.SampleLevel(linClamp, clamp(uvG + float2(-rMicro.x, -rMicro.y), bgValidUvBounds.xy, bgValidUvBounds.zw), 0.0).rgb * 0.12;
+        float interiorSoftWeight = (1.0 - smoothstep(0.15, 0.65, tBevel)) * 0.10;
+        refrBg = lerp(refrSharp, microSoft, interiorSoftWeight);
+
+        // Optical glass vibrancy: gently enrich transmitted color saturation so glass stays luminous, never chalky grey.
+        float lumRefr = dot(refrBg, float3(0.2126, 0.7152, 0.0722));
+        refrBg = saturate(lerp(float3(lumRefr, lumRefr, lumRefr), refrBg, 1.12));
     } else if (darkTheme < 0.5) {
         refrBg = float3(0.88, 0.91, 0.95);
     }
 
     float3 glassRgb = refrBg;
+    float bgLum = dot(refrBg, float3(0.2126, 0.7152, 0.0722));
     if (darkTheme > 0.5) {
-        float bgLum = dot(refrBg, float3(0.2126, 0.7152, 0.0722));
-        float adaptiveGlaze = saturate((bgLum - 0.36) * 0.50) * 0.22;
-        float glaze = saturate(0.15 + 0.11 * tBevel + adaptiveGlaze);
-        glassRgb = lerp(refrBg, float3(0.058, 0.072, 0.108), glaze);
+        float adaptiveGlaze = saturate((bgLum - 0.50) * 0.40) * 0.12;
+        float glaze = saturate(0.08 + 0.07 * tBevel + adaptiveGlaze);
+        glassRgb = lerp(refrBg, float3(0.055, 0.068, 0.102), glaze);
     } else {
-        float glaze = 0.19 + 0.12 * tBevel;
-        glassRgb = lerp(refrBg, float3(0.972, 0.984, 1.000), glaze);
+        // Clear optical glass: only a whisper of glaze (thicker toward the rim). No extra white over dark
+        // backdrops -- that turned the panel into a milky grey slab instead of transparent glass.
+        float glaze = saturate(0.035 + 0.05 * tBevel);
+        glassRgb = lerp(refrBg, float3(0.985, 0.992, 1.000), glaze);
     }
 
     float2 uiUv = (p + halfSize) / max(cardSizePx, float2(1.0, 1.0));
@@ -251,29 +287,29 @@ float4 PSMain(Vertex v) : SV_TARGET {
 
     float internalDark = smoothstep(-6.0 * dpiScale, -1.4 * dpiScale, sdf) *
                          (1.0 - smoothstep(-1.4 * dpiScale, 0.0, sdf));
-    glassRgb *= (1.0 - internalDark * (darkTheme > 0.5 ? 0.20 : 0.10));
+    glassRgb *= (1.0 - internalDark * (darkTheme > 0.5 ? 0.24 : 0.14));
 
-    float fresnel = safePow(1.0 - saturate(N.z), 2.8);
+    float fresnel = safePow(1.0 - saturate(N.z), 2.6);
     float3 L1 = normalize(float3(-0.42, -0.82, 0.40));
     float3 L2 = normalize(float3( 0.54,  0.70, 0.46));
     float spec1 = safePow(max(dot(N, L1), 0.0), 13.0) * (0.30 + 0.70 * tBevel);
-    float spec2 = (tBevel > 1e-4) ? (safePow(max(dot(N, L2), 0.0), 15.0) * 0.36 * tBevel) : 0.0;
+    float spec2 = (tBevel > 1e-4) ? (safePow(max(dot(N, L2), 0.0), 15.0) * 0.40 * tBevel) : 0.0;
 
     float rimBand = smoothstep(-2.4 * dpiScale, -0.3 * dpiScale, sdf) *
                     (1.0 - smoothstep(-0.3 * dpiScale, 0.7 * dpiScale, sdf));
     float innerRim = smoothstep(-5.2 * dpiScale, -1.8 * dpiScale, sdf) *
                      (1.0 - smoothstep(-1.8 * dpiScale, -0.3 * dpiScale, sdf));
-    float rimDir = 0.42 + 0.58 * saturate(dot(N.xy, L1.xy) * 0.5 + 0.5);
+    float rimDir = 0.44 + 0.56 * saturate(dot(N.xy, L1.xy) * 0.5 + 0.5);
 
-    float3 prism = float3(0.76, 0.91, 1.00) * (fresnel * 0.30 + spec1 * 0.68) +
-                   float3(1.00, 0.92, 0.85) * (spec2 * 0.34);
+    float3 prism = float3(0.78, 0.92, 1.00) * (fresnel * 0.36 + spec1 * 0.72) +
+                   float3(1.00, 0.93, 0.86) * (spec2 * 0.38);
     float diagTerm = pNorm.x * 0.55 + pNorm.y * 0.75 + 0.34;
     float diagCaustic = exp(-(diagTerm * diagTerm) * 3.6) *
-                        (darkTheme > 0.5 ? 0.060 : 0.085);
-    float curGlow = curProx * 0.17;
-    glassRgb += prism + float3(1.0, 1.0, 1.0) * (rimBand * rimDir * 0.56 + innerRim * 0.11 + diagCaustic + curGlow);
+                        (darkTheme > 0.5 ? 0.024 : 0.030);
+    float curGlow = curProx * 0.19;
+    glassRgb += prism + float3(1.0, 1.0, 1.0) * (rimBand * rimDir * 0.68 + innerRim * 0.14 + diagCaustic + curGlow);
 
-    float topSheen = smoothstep(0.0, -halfSize.y, p.y) * 0.048;
+    float topSheen = smoothstep(0.0, -halfSize.y, p.y) * 0.018;
     glassRgb += float3(1.0, 1.0, 1.0) * topSheen;
 
     float3 outRgb = glassRgb;
@@ -367,6 +403,7 @@ struct LiquidGlassSurface::SharedGpuResources {
         bool stopped = false;
         bool closedByOs = false;
         bool recreating = false;
+        bool paused = false;
         std::vector<std::shared_ptr<LiveSubscriber>> subscribers;
     };
 
@@ -391,6 +428,25 @@ struct LiquidGlassSurface::SharedGpuResources {
         uint64_t activeSessionFrames = 0;
 
         ~LiveMonitorSession() { stop(); }
+
+        void setPaused(bool paused) noexcept {
+            std::lock_guard<std::mutex> slk(sessionMu);
+            if (pending) {
+                std::lock_guard<std::mutex> lk(pending->mu);
+                pending->paused = paused;
+                if (paused && pending->frame) {
+                    try { pending->frame.Close(); } catch (...) {}
+                    pending->frame = nullptr;
+                }
+            }
+            if (session) {
+                try {
+                    session.MinUpdateInterval(paused
+                        ? std::chrono::seconds(60)
+                        : std::chrono::microseconds(16667));
+                } catch (...) {}
+            }
+        }
 
         void stop() noexcept {
             std::lock_guard<std::mutex> slk(sessionMu);
@@ -477,7 +533,7 @@ struct LiquidGlassSurface::SharedGpuResources {
                         std::vector<std::shared_ptr<LiveSubscriber>> toPost;
                         {
                             std::lock_guard<std::mutex> lk(state->mu);
-                            if (state->stopped || state->closedByOs || state->recreating) {
+                            if (state->stopped || state->closedByOs || state->recreating || state->paused || state->subscribers.empty()) {
                                 next.Close();
                                 return;
                             }
@@ -604,6 +660,7 @@ struct LiquidGlassSurface::SharedGpuResources {
             std::lock_guard<std::mutex> plk(sess->pending->mu);
             sess->pending->subscribers.push_back(std::move(sub));
         }
+        sess->setPaused(false);
         return id;
     }
 
@@ -630,7 +687,7 @@ struct LiquidGlassSurface::SharedGpuResources {
 
     void unsubscribeLiveMonitor(HMONITOR mon, uint64_t subId) {
         if (!mon || subId == 0) return;
-        std::shared_ptr<LiveMonitorSession> stopSess;
+        std::shared_ptr<LiveMonitorSession> parkSess;
         {
             std::lock_guard<std::mutex> lk(liveMu);
             auto it = liveMonitors.find(mon);
@@ -644,28 +701,20 @@ struct LiquidGlassSurface::SharedGpuResources {
                     [subId](const std::shared_ptr<LiveSubscriber>& s) { return !s || s->id == subId; }),
                     subs.end());
                 empty = subs.empty();
-                if (empty) {
-                    // Mark stopped while still holding liveMu so a concurrent subscribe creates a clean fresh session.
-                    sess->pending->stopped = true;
-                }
             } else {
                 empty = true;
             }
             if (empty) {
-                stopSess = std::move(sess);
-                liveMonitors.erase(it);
+                // Park the persistent WGC monitor session instead of destroying/recreating the frame pool on every
+                // popup close (Windows 11 + AMD WDDM leaks ~32-64 MB of Dedicated VRAM per pool close/recreate).
+                // Full teardown still runs cleanly in stopAllLiveMonitorsAndTrim() on VRAM sleep & shutdown.
+                parkSess = sess;
             }
         }
-        if (stopSess) {
-            const uint64_t deliveredFrames = stopSess->activeSessionFrames;
-            stopSess->stop();
-            if (d3dCtx) d3dCtx->Flush();
-            ComPtr<IDXGIDevice3> d3;
-            if (d3dDevice && SUCCEEDED(d3dDevice.As(&d3)) && d3) {
-                d3->Trim();
-            }
-            SD_LOG_INFO("glass", "Live WGC monitor backdrop stopped (0 active glass surfaces, frames=%llu)",
-                static_cast<unsigned long long>(deliveredFrames));
+        if (parkSess) {
+            parkSess->setPaused(true);
+            SD_LOG_INFO("glass", "Live WGC monitor backdrop parked (0 active glass surfaces, frames=%llu)",
+                static_cast<unsigned long long>(parkSess->activeSessionFrames));
         }
     }
 
@@ -720,42 +769,45 @@ struct LiquidGlassSurface::SharedGpuResources {
         if (frame) {
             try {
                 const auto contentSize = frame.ContentSize();
-                auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                ComPtr<ID3D11Texture2D> srcTex;
-                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&srcTex))) && srcTex) {
-                    D3D11_TEXTURE2D_DESC srcDesc{};
-                    srcTex->GetDesc(&srcDesc);
-                    if (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && srcDesc.Width > 0 && srcDesc.Height > 0) {
-                        if (!sess->monitorTex ||
-                            sess->monTexW != static_cast<int>(srcDesc.Width) ||
-                            sess->monTexH != static_cast<int>(srcDesc.Height)) {
-                            sess->monitorTex.Reset();
-                            D3D11_TEXTURE2D_DESC td{};
-                            td.Width = srcDesc.Width;
-                            td.Height = srcDesc.Height;
-                            td.MipLevels = 1;
-                            td.ArraySize = 1;
-                            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                            td.SampleDesc.Count = 1;
-                            td.Usage = D3D11_USAGE_DEFAULT;
-                            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                            if (SUCCEEDED(d3dDevice->CreateTexture2D(&td, nullptr, &sess->monitorTex))) {
-                                sess->monTexW = static_cast<int>(srcDesc.Width);
-                                sess->monTexH = static_cast<int>(srcDesc.Height);
-                            } else {
-                                sess->monTexW = sess->monTexH = 0;
+                {
+                    auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                    ComPtr<ID3D11Texture2D> srcTex;
+                    if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&srcTex))) && srcTex) {
+                        D3D11_TEXTURE2D_DESC srcDesc{};
+                        srcTex->GetDesc(&srcDesc);
+                        if (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && srcDesc.Width > 0 && srcDesc.Height > 0) {
+                            if (!sess->monitorTex ||
+                                sess->monTexW != static_cast<int>(srcDesc.Width) ||
+                                sess->monTexH != static_cast<int>(srcDesc.Height)) {
+                                sess->monitorTex.Reset();
+                                D3D11_TEXTURE2D_DESC td{};
+                                td.Width = srcDesc.Width;
+                                td.Height = srcDesc.Height;
+                                td.MipLevels = 1;
+                                td.ArraySize = 1;
+                                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                                td.SampleDesc.Count = 1;
+                                td.Usage = D3D11_USAGE_DEFAULT;
+                                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                                if (SUCCEEDED(d3dDevice->CreateTexture2D(&td, nullptr, &sess->monitorTex))) {
+                                    sess->monTexW = static_cast<int>(srcDesc.Width);
+                                    sess->monTexH = static_cast<int>(srcDesc.Height);
+                                } else {
+                                    sess->monTexW = sess->monTexH = 0;
+                                }
                             }
-                        }
-                        if (sess->monitorTex) {
-                            d3dCtx->CopyResource(sess->monitorTex.Get(), srcTex.Get());
-                            ++sess->frameSeq;
-                            ++sess->activeSessionFrames;
+                            if (sess->monitorTex) {
+                                d3dCtx->CopyResource(sess->monitorTex.Get(), srcTex.Get());
+                                ++sess->frameSeq;
+                                ++sess->activeSessionFrames;
+                            }
                         }
                     }
                 }
                 const bool sizeChanged = (contentSize.Width > 0 && contentSize.Height > 0) &&
                     (contentSize.Width != sess->size.Width || contentSize.Height != sess->size.Height);
                 frame.Close();
+                frame = nullptr;
                 if (sizeChanged && devCopy && sess->pool) {
                     {
                         std::lock_guard<std::mutex> plk(sess->pending->mu);
@@ -786,6 +838,28 @@ struct LiquidGlassSurface::SharedGpuResources {
         outH = sess->monTexH;
         outSeq = sess->frameSeq;
         return true;
+    }
+
+    void stopAllLiveMonitorsAndTrim() noexcept {
+        std::map<HMONITOR, std::shared_ptr<LiveMonitorSession>> toStop;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            toStop.swap(liveMonitors);
+        }
+        for (auto& [mon, sess] : toStop) {
+            (void)mon;
+            if (sess) sess->stop();
+        }
+        if (d3dCtx) {
+            d3dCtx->ClearState();
+            d3dCtx->Flush();
+        }
+        ComPtr<IDXGIDevice3> d3;
+        if (d3dDevice && SUCCEEDED(d3dDevice.As(&d3)) && d3) {
+            d3->Trim();
+        }
+        SD_LOG_INFO("glass", "SharedGpuResources live WGC monitors stopped & GPU trimmed (%zu stopped)",
+            toStop.size());
     }
 
     ~SharedGpuResources() {
@@ -860,14 +934,20 @@ bool getCompiledGlassBytecode(ComPtr<ID3DBlob>& outVs, ComPtr<ID3DBlob>& outPs) 
 
 } // namespace
 
-std::shared_ptr<LiquidGlassSurface::SharedGpuResources> LiquidGlassSurface::acquireSharedGpuResources() {
+std::shared_ptr<LiquidGlassSurface::SharedGpuResources> LiquidGlassSurface::acquireSharedGpuResources(bool createIfMissing) {
     static std::mutex mu;
     static std::weak_ptr<LiquidGlassSurface::SharedGpuResources> weakRes;
     std::lock_guard<std::mutex> lk(mu);
     if (auto existing = weakRes.lock()) {
+        if (!createIfMissing) {
+            return existing;
+        }
         if (!existing->d3dDevice || SUCCEEDED(existing->d3dDevice->GetDeviceRemovedReason())) {
             return existing;
         }
+    }
+    if (!createIfMissing) {
+        return nullptr;
     }
 
     auto res = std::make_shared<LiquidGlassSurface::SharedGpuResources>();
@@ -1066,8 +1146,87 @@ void LiquidGlassSurface::shutdown() {
     initialized_ = false;
 }
 
+void LiquidGlassSurface::suspendGpuForSleep() {
+    setLiveBackdropActive(false, nullptr, 0, 0, 0, 0, 0);
+    gpuBmpCache_.clear();
+    if (bgScratchDc_) {
+        if (bgScratchOldBm_) SelectObject(bgScratchDc_, bgScratchOldBm_);
+        DeleteDC(bgScratchDc_);
+        bgScratchDc_ = nullptr;
+    }
+    if (bgScratchHbm_) {
+        DeleteObject(bgScratchHbm_);
+        bgScratchHbm_ = nullptr;
+    }
+    bgScratchOldBm_ = nullptr;
+    bgScratchBits_ = nullptr;
+    bgScratchW_ = bgScratchH_ = 0;
+    captureBuf_.clear();
+    captureBuf_.shrink_to_fit();
+
+    testReadbackTex_.Reset();
+    testRbW_ = testRbH_ = 0;
+    uiD2dTgt_.Reset();
+    uiSrv_.Reset();
+    uiTex_.Reset();
+    uiW_ = uiH_ = 0;
+    bgSrv_.Reset();
+    bgTex_.Reset();
+    bgW_ = bgH_ = 0;
+    bgValidMinU_ = bgValidMinV_ = 0.0f;
+    bgValidMaxU_ = bgValidMaxV_ = 1.0f;
+    if (d3dCtx_) {
+        d3dCtx_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    if (dcompVisual_ && dcomp_) {
+        dcompVisual_->SetContent(nullptr);
+        dcomp_->Commit();
+    }
+    rtv_.Reset();
+    backBuffer_.Reset();
+    swapChain_.Reset();
+    canvasW_ = canvasH_ = 0;
+    trimGpuResources();
+}
+
+void LiquidGlassSurface::releaseSharedGpuForSleep() noexcept {
+    if (auto sp = acquireSharedGpuResources(false)) {
+        sp->stopAllLiveMonitorsAndTrim();
+    }
+}
+
+bool LiquidGlassSurface::recoverIfDeviceLost() {
+    if (!initialized_ || !targetHwnd_) return false;
+    const bool deviceLost = !gpuReady_ || !d3dDevice_ || FAILED(d3dDevice_->GetDeviceRemovedReason());
+    if (!deviceLost) return true;
+    const ULONGLONG now = GetTickCount64();
+    if (lastRecoveryTick_ != 0 && now - lastRecoveryTick_ < 500) return false;
+    lastRecoveryTick_ = now;
+
+    const HWND savedHwnd = targetHwnd_;
+    const int savedCanvasW = canvasW_;
+    const int savedCanvasH = canvasH_;
+    const int savedUiW = uiW_;
+    const int savedUiH = uiH_;
+    const float savedDpi = texts_.builtDpi;
+    shutdown();
+    if (!init(savedHwnd) || !gpuReady_) return false;
+    if (savedDpi > 0.0f) ensureTexts(savedDpi);
+    if (savedCanvasW > 0 && savedCanvasH > 0) {
+        ensureSwapChainSize(savedCanvasW, savedCanvasH);
+    }
+    if (savedUiW > 0 && savedUiH > 0) {
+        ensureUiTextureSize(savedUiW, savedUiH);
+    }
+    return gpuReady_;
+}
+
 bool LiquidGlassSurface::ensureSwapChainSize(int w, int h) {
-    if (!gpuReady_ || w <= 0 || h <= 0) return false;
+    if (w <= 0 || h <= 0) return false;
+    if (!gpuReady_ || (d3dDevice_ && FAILED(d3dDevice_->GetDeviceRemovedReason()))) {
+        if (!recoverIfDeviceLost()) return false;
+    }
+    if (!gpuReady_) return false;
     if (swapChain_ && canvasW_ == w && canvasH_ == h && rtv_) return true;
 
     if (!swapChain_) {
@@ -1112,7 +1271,11 @@ bool LiquidGlassSurface::ensureSwapChainSize(int w, int h) {
 }
 
 bool LiquidGlassSurface::ensureUiTextureSize(int w, int h) {
-    if (!gpuReady_ || !d2dCtx_ || w <= 0 || h <= 0) return false;
+    if (w <= 0 || h <= 0) return false;
+    if (!gpuReady_ || (d3dDevice_ && FAILED(d3dDevice_->GetDeviceRemovedReason()))) {
+        if (!recoverIfDeviceLost()) return false;
+    }
+    if (!gpuReady_ || !d2dCtx_) return false;
     if (uiTex_ && uiSrv_ && uiD2dTgt_ && uiW_ == w && uiH_ == h) return true;
 
     gpuBmpCache_.clear();
@@ -1637,8 +1800,10 @@ bool LiquidGlassSurface::render(
     // Always Present() the DirectComposition SwapChain even when readback is requested,
     // so WS_EX_NOREDIRECTIONBITMAP windows never stay blank/unpresented on screen.
     const HRESULT presentHr = swapChain_->Present(0, 0);
-    if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET) {
+    if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET ||
+        (d3dDevice_ && FAILED(d3dDevice_->GetDeviceRemovedReason()))) {
         gpuReady_ = false;
+        recoverIfDeviceLost();
     }
     if (outTestPixels) {
         return !outTestPixels->bgra.empty();

@@ -81,6 +81,33 @@ float TopBarController::computeRelativeLuminance(uint8_t r, uint8_t g, uint8_t b
     return 0.2126f * toLinear(r) + 0.7152f * toLinear(g) + 0.0722f * toLinear(b);
 }
 
+float TopBarController::computeLinearLuminanceFromBgraStrip(
+    const uint8_t* bgra,
+    int width,
+    int height,
+    int strideBytes) noexcept {
+    if (!bgra || width <= 0 || height <= 0 || strideBytes < width * 4) return 0.0f;
+    // Compute true per-pixel linear luminance (avoiding Jensen's inequality from averaging sRGB first)
+    // and weight the left (0..32%) and right (62..100%) TopBar text/icon regions higher than the empty center.
+    const int stepX = std::max(1, width / 96);
+    const int stepY = std::max(1, height / 6);
+    const int leftZoneEnd = (width * 32) / 100;
+    const int rightZoneStart = (width * 62) / 100;
+    double weightedSum = 0.0;
+    double weightTotal = 0.0;
+    for (int y = 0; y < height; y += stepY) {
+        const uint8_t* row = bgra + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+        for (int x = 0; x < width; x += stepX) {
+            const size_t off = static_cast<size_t>(x) * 4u;
+            const double w = (x <= leftZoneEnd || x >= rightZoneStart) ? 1.5 : 1.0;
+            const double lum = static_cast<double>(computeRelativeLuminance(row[off + 2], row[off + 1], row[off + 0]));
+            weightedSum += lum * w;
+            weightTotal += w;
+        }
+    }
+    return (weightTotal > 0.0) ? static_cast<float>(weightedSum / weightTotal) : 0.0f;
+}
+
 void TopBarController::resolveWallpaperFallbackRgb(
     bool hasSolidBgColor,
     uint32_t solidBgColorRef,
@@ -121,8 +148,24 @@ void TopBarController::resolveWallpaperFallbackRgb(
 }
 
 void TopBarController::setWallpaperSampleColor(uint8_t r, uint8_t g, uint8_t b) {
-    const float lum = computeRelativeLuminance(r, g, b);
-    useDarkForeground_ = (lum >= cfg_.darkTextLuminanceThreshold);
+    setWallpaperLuminance(computeRelativeLuminance(r, g, b), false);
+}
+
+bool TopBarController::setWallpaperLuminance(float linearLuminance, bool useHysteresis) {
+    const bool prev = useDarkForeground_;
+    const float lum = std::clamp(linearLuminance, 0.0f, 1.0f);
+    const float th = std::clamp(cfg_.darkTextLuminanceThreshold, 0.10f, 0.85f);
+    if (!useHysteresis) {
+        useDarkForeground_ = (lum >= th);
+    } else {
+        const float hb = std::clamp(cfg_.darkTextHysteresisHalfBand, 0.0f, 0.15f);
+        if (useDarkForeground_) {
+            if (lum <= th - hb) useDarkForeground_ = false;
+        } else {
+            if (lum >= th + hb) useDarkForeground_ = true;
+        }
+    }
+    return useDarkForeground_ != prev;
 }
 
 void TopBarController::setForegroundContext(bool isDesktop, std::wstring appName, bool isFullscreen) {

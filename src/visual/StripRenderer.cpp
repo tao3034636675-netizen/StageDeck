@@ -4,7 +4,7 @@
 #include <d3d10_1.h>
 #include <d3dcompiler.h>
 #include <dcomp.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 
 #include <algorithm>
 #include <cmath>
@@ -275,6 +275,33 @@ struct StripRenderer::Impl {
         return SUCCEEDED(device->CreateRasterizerState(&raster, &rasterizer));
     }
 
+    bool ensureSwapChain() {
+        if (swapChain && renderTarget) return true;
+        if (!device || !composition || !visual || !target || width == 0 || height == 0) return false;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
+        DXGI_SWAP_CHAIN_DESC1 chain{};
+        chain.Width = width;
+        chain.Height = height;
+        chain.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        chain.SampleDesc.Count = 1;
+        chain.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        chain.BufferCount = 3;
+        chain.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        chain.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &chain, nullptr, &swapChain)) ||
+            FAILED(visual->SetContent(swapChain.Get())) ||
+            FAILED(target->SetRoot(visual.Get())) ||
+            FAILED(composition->Commit())) {
+            swapChain.Reset();
+            return false;
+        }
+        return attachBackBuffer();
+    }
+
     bool attachBackBuffer() {
         return SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) &&
             SUCCEEDED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTarget));
@@ -364,6 +391,41 @@ StripRenderer::~StripRenderer() = default;
 
 ID3D11Device* StripRenderer::device() const { return impl_->device.Get(); }
 
+void StripRenderer::shutdown() {
+    auto& state = *impl_;
+    if (state.context) {
+        state.context->OMSetRenderTargets(0, nullptr, nullptr);
+        state.context->ClearState();
+    }
+    state.readback.Reset();
+    state.renderTarget.Reset();
+    state.backBuffer.Reset();
+    state.visual.Reset();
+    state.target.Reset();
+    state.composition.Reset();
+    state.swapChain.Reset();
+    state.rasterizer.Reset();
+    state.blend.Reset();
+    state.sampler.Reset();
+    state.constants.Reset();
+    state.pixelShader.Reset();
+    state.vertexShader.Reset();
+    state.context.Reset();
+    state.device.Reset();
+    state.sharedGpuKeepAlive.reset();
+    state.width = 0;
+    state.height = 0;
+}
+
+bool StripRenderer::reinitialize(HWND overlay) {
+    shutdown();
+    return initialize(overlay);
+}
+
+bool StripRenderer::isDeviceLost() const noexcept {
+    return !impl_ || !impl_->device || FAILED(impl_->device->GetDeviceRemovedReason());
+}
+
 bool StripRenderer::initialize(HWND overlay) {
     if (!overlay || impl_->device) return false;
     auto& state = *impl_;
@@ -426,8 +488,13 @@ bool StripRenderer::initialize(HWND overlay) {
 
 bool StripRenderer::resize(uint32_t width, uint32_t height) {
     auto& state = *impl_;
-    if (!state.swapChain || width == 0 || height == 0 ||
+    if (width == 0 || height == 0 ||
         width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
+    if (!state.swapChain) {
+        state.width = width;
+        state.height = height;
+        return state.device != nullptr;
+    }
     if (width == state.width && height == state.height) return true;
     state.context->OMSetRenderTargets(0, nullptr, nullptr);
     state.renderTarget.Reset();
@@ -439,9 +506,39 @@ bool StripRenderer::resize(uint32_t width, uint32_t height) {
     return state.attachBackBuffer();
 }
 
+void StripRenderer::suspendGpu() noexcept {
+    auto& state = *impl_;
+    if (!state.device) return;
+    if (state.context) {
+        state.context->OMSetRenderTargets(0, nullptr, nullptr);
+        state.context->ClearState();
+    }
+    if (state.visual && state.composition) {
+        state.visual->SetContent(nullptr);
+        state.composition->Commit();
+    }
+    state.renderTarget.Reset();
+    state.backBuffer.Reset();
+    state.readback.Reset();
+    state.swapChain.Reset();
+    if (state.context) {
+        state.context->Flush();
+    }
+    ComPtr<IDXGIDevice3> d3;
+    if (SUCCEEDED(state.device.As(&d3)) && d3) {
+        d3->Trim();
+    }
+}
+
+bool StripRenderer::resumeGpu() {
+    auto& state = *impl_;
+    return state.ensureSwapChain();
+}
+
 bool StripRenderer::draw(std::span<const DrawCard> cards, float dpiScale,
     const layout::LayoutTokens& tokens, PreviewPixels* screenshot, uint32_t syncInterval) {
     auto& state = *impl_;
+    if (!state.renderTarget && !state.ensureSwapChain()) return false;
     if (!state.renderTarget || !std::isfinite(dpiScale) || dpiScale <= 0) return false;
     auto qpcNow = []() noexcept -> double {
         LARGE_INTEGER li{};

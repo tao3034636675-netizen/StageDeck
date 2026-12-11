@@ -95,4 +95,16 @@ OurState classifyOurState(HWND hwnd, const WindowJournalEntry& e, int64_t* outCl
 enum class IdentityCheck { Same = 0, Gone, Unverifiable };
 IdentityCheck checkIdentity(const WindowJournalEntry& e, std::string* outReason = nullptr);
 
+// ---- De-elevated shell launch ------------------------------------------------------------------------------
+
+// Launches a file, shortcut, folder, or shell target via Explorer's Medium-integrity desktop shell when StageDeck is
+// elevated, so user apps (e.g. Antigravity, WeChat, Steam) do not inherit Administrator elevation and break UIPI
+// (such as Medium-integrity IME voice hooks like WeType Right-Alt dictation or Explorer drag-and-drop).
+// Falls back to ShellExecuteExW when not elevated or when Explorer COM is unavailable.
+bool shellExecuteDeElevated(const std::wstring& file,
+                            const std::wstring& args = {},
+                            const std::wstring& dir = {},
+                            const wchar_t* verb = L"open",
+                            int showCmd = SW_SHOWNORMAL);
+
 } // namespace stagedeck::win::safe

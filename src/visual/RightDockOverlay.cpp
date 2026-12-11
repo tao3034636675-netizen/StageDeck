@@ -1,7 +1,9 @@
 #include "visual/RightDockOverlay.h"
 
 #include "common/Logger.h"
+#include "common/PerfDiag.h"
 #include "visual/FileTransferHelper.h"
+#include "window/SafeCalls.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -94,7 +96,11 @@ std::wstring findWeChatExeOnDiskUncached() {
 }
 
 std::wstring findWeChatExeOnDisk() {
-    return findWeChatExeOnDiskUncached();
+    // Install path doesn't change while we run; cache a hit so later launches skip disk/registry probing.
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
+    cached = findWeChatExeOnDiskUncached();
+    return cached;
 }
 
 bool isHwndWeChatProcess(HWND hw) {
@@ -399,6 +405,7 @@ void RightDockOverlay::setDragDropHover(bool hovering) {
 }
 
 void RightDockOverlay::setFullscreenHidden(bool hidden) {
+    if (vramSleep_) hidden = true;
     const bool prev = controller_.isFullscreenHidden();
     const double nowMs = currentClockMs();
     if (hidden) syncFolderLiveBackdrop(false);
@@ -406,12 +413,41 @@ void RightDockOverlay::setFullscreenHidden(bool hidden) {
     if (prev == hidden && !hidden) return;
     syncPacer(nowMs);
     const auto snap = controller_.buildSnapshot();
-    if (!hidden) {
+    if (!hidden && !vramSleep_) {
         pillUiDirty_ = true;
         renderPillFrame(snap);
         renderFolderFrame(snap);
     }
     syncVisibility(snap);
+}
+
+void RightDockOverlay::setVramSleep(bool sleeping) {
+    if (sleeping) {
+        vramSleep_ = true;
+        syncFolderLiveBackdrop(false);
+        controller_.setFullscreenHidden(true, currentClockMs());
+        pacer_.setAnimating(false);
+        pacer_.cancelDelay();
+        for (HWND hw : { previewHwnd_, wechatZoomHwnd_, folderHwnd_, pillHwnd_ }) {
+            if (hw) ShowWindow(hw, SW_HIDE);
+        }
+        lastPillShown_ = lastFolderShown_ = lastZoomShown_ = lastPreviewShown_ = false;
+        wcFrameSrv_.Reset();
+        wcFrameTex_.Reset();
+        wcFrameW_ = wcFrameH_ = 0;
+        folderGlass_.suspendGpuForSleep();
+        zoomGlass_.suspendGpuForSleep();
+        shortcutBmpCache_.clear();
+        lastPillRt_ = nullptr;
+        fallbackFolder_.release();
+        fallbackZoom_.release();
+        previewTip_.release();
+    } else if (vramSleep_) {
+        vramSleep_ = false;
+        pillUiDirty_ = true;
+        folderUiDirty_ = true;
+        ensureLayoutsAndBackdrops(false, false, false);
+    }
 }
 
 void RightDockOverlay::setDarkWallpaperTheme(bool darkWallpaper) {
@@ -1424,7 +1460,9 @@ HWND RightDockOverlay::findWeChatMainWindow() const {
 }
 
 bool RightDockOverlay::captureWindowToZoomSrv(HWND targetHwnd) {
-    if (!targetHwnd || !IsWindow(targetHwnd) || !zoomGlass_.hasGpuPipeline()) return false;
+    if (!targetHwnd || !IsWindow(targetHwnd)) return false;
+    zoomGlass_.recoverIfDeviceLost();
+    if (!zoomGlass_.hasGpuPipeline() || !zoomGlass_.d3dDevice()) return false;
     RECT rc{};
     if (!GetWindowRect(targetHwnd, &rc)) return false;
     const int w = rc.right - rc.left;
@@ -1471,6 +1509,13 @@ bool RightDockOverlay::captureWindowToZoomSrv(HWND targetHwnd) {
                     if (true) {
                         for (size_t i = 3; i < totalBytes; i += 4) bytes[i] = 255;
                         bool texReady = (wcFrameTex_ != nullptr && wcFrameW_ == w && wcFrameH_ == h);
+                        if (texReady) {
+                            ComPtr<ID3D11Device> texDev;
+                            wcFrameTex_->GetDevice(&texDev);
+                            if (texDev.Get() != dev) {
+                                texReady = false;
+                            }
+                        }
                         if (!texReady) {
                             wcFrameSrv_.Reset();
                             wcFrameTex_.Reset();
@@ -1522,7 +1567,14 @@ void RightDockOverlay::launchOrWakeWeChat() {
 
     const std::wstring exe = findWeChatExeOnDisk();
     if (!exe.empty()) {
-        ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // WeChat hidden in its own tray (or not running): re-running Weixin.exe wakes it. ShellExecute /
+        // Explorer ShellDispatch can block for ~0.5s, so launch off the UI thread; onAnimTick's
+        // waitingWeChatUntilMs_ poll picks the window up when it appears.
+        std::thread([exe]() {
+            const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            win::safe::shellExecuteDeElevated(exe, {}, {}, L"open", SW_SHOWNORMAL);
+            if (SUCCEEDED(hrCom)) CoUninitialize();
+        }).detach();
         waitingWeChatUntilMs_ = currentClockMs() + 4500.0;
     }
 }
@@ -1540,7 +1592,14 @@ void RightDockOverlay::applyWeChatDockedWindow(const core::RightDockSnapshot& sn
     const int y = static_cast<int>(std::lround(snap.wechatDockRectScreen.top));
     const int w = static_cast<int>(std::lround(snap.wechatDockRectScreen.width()));
     const int h = static_cast<int>(std::lround(snap.wechatDockRectScreen.height()));
-    SetWindowPos(hw, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    // Move/size first while still hidden, then show via ShowWindow so WeChat receives WM_SHOWWINDOW(TRUE).
+    // SetWindowPos(SWP_SHOWWINDOW) alone never sends it after our SW_HIDE, and WeChat then keeps treating its main
+    // window as "hidden to tray" and silently refuses files dragged in from Explorer.
+    SetWindowPos(hw, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+    if (!IsWindowVisible(hw)) {
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+        SetWindowPos(hw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     controller_.markWeChatLiveWindowReady(true);
 }
 
@@ -1893,7 +1952,15 @@ LRESULT RightDockOverlay::handlePillMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const auto [lx, ly] = screenToPillLocal(pt.x, pt.y);
         const auto pre = controller_.buildSnapshot();
         const double nowMs = currentClockMs();
+        double perfMark = perfdiag::enabled() ? perfdiag::nowMs() : 0.0;
+        auto perfStep = [&](const char* what) {
+            if (!perfdiag::enabled()) return;
+            const double t = perfdiag::nowMs();
+            if (t - perfMark > 2.0) perfdiag::logLine("dock click step %s %.1fms", what, t - perfMark);
+            perfMark = t;
+        };
         const auto res = controller_.onPillClickDetailLocal(lx, ly, nowMs);
+        perfStep("controllerClick");
         if (res.hit == core::RightPillHit::Folder) {
             if (pre.wechatState != core::RightWeChatAnimState::Collapsed) {
                 hideWeChatForCollapse();
@@ -1915,15 +1982,21 @@ LRESULT RightDockOverlay::handlePillMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
                 callbacks_.onActivateShortcut(pre.shortcuts[static_cast<size_t>(res.shortcutIndex)]);
             }
         }
+        perfStep("hitAction(layout/backdrop/wechat)");
         pillUiDirty_ = true;
         folderUiDirty_ = true;
         syncPacer(nowMs);
         const auto snap = controller_.buildSnapshot();
         renderPillFrame(snap);
+        perfStep("renderPill");
         renderFolderFrame(snap);
+        perfStep("renderFolder");
         renderWeChatZoomFrame(snap);
+        perfStep("renderZoom");
         syncVisibility(snap);
+        perfStep("syncVisibility");
         if (callbacks_.onExpandedStateChanged) callbacks_.onExpandedStateChanged();
+        perfStep("onExpandedStateChanged");
         return 0;
     }
     default:

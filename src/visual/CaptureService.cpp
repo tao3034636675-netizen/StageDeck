@@ -13,6 +13,7 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -82,6 +83,7 @@ struct PendingFrame {
     capture::Direct3D11CaptureFrame frame{ nullptr };
     bool stopped = false;
     bool recreating = false;
+    bool paused = false;
     std::shared_ptr<Notifications> notifications;
     std::shared_ptr<void> readyEvent;
 };
@@ -91,10 +93,30 @@ struct CaptureSession {
     capture::GraphicsCaptureSession session{ nullptr };
     winrt::event_token token{};
     bool subscribed = false;
+    bool paused = false;
     std::shared_ptr<PendingFrame> pending;
     winrt::Windows::Graphics::SizeInt32 size{};
 
     ~CaptureSession() { stop(); }
+
+    void setPaused(bool value) noexcept {
+        paused = value;
+        if (pending) {
+            std::lock_guard lock(pending->mutex);
+            pending->paused = value;
+            if (value && pending->frame) {
+                try { pending->frame.Close(); } catch (...) {}
+                pending->frame = nullptr;
+            }
+        }
+        if (session) {
+            try {
+                session.MinUpdateInterval(value
+                    ? std::chrono::seconds(60)
+                    : std::chrono::microseconds(33334));
+            } catch (...) {}
+        }
+    }
 
     void stop() noexcept {
         if (pending) {
@@ -107,7 +129,12 @@ struct CaptureSession {
         try { if (pool && subscribed) pool.FrameArrived(token); } catch (...) {}
         subscribed = false;
         try { if (session) session.Close(); } catch (...) {}
-        try { if (pool) pool.Close(); } catch (...) {}
+        try {
+            if (pool) {
+                while (auto f = pool.TryGetNextFrame()) f.Close();
+                pool.Close();
+            }
+        } catch (...) {}
         session = nullptr;
         pool = nullptr;
     }
@@ -123,7 +150,7 @@ struct CaptureSession {
             size = item.Size();
             if (size.Width <= 0 || size.Height <= 0) return false;
             pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(device,
-                directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+                directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
             session = pool.CreateCaptureSession(item);
             try { session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { session.IsBorderRequired(false); } catch (...) {}
@@ -143,7 +170,7 @@ struct CaptureSession {
                     std::shared_ptr<Notifications> notify;
                     {
                         std::lock_guard lock(state->mutex);
-                        if (state->stopped || state->recreating) { next.Close(); return; }
+                        if (state->stopped || state->recreating || state->paused) { next.Close(); return; }
                         if (state->frame) state->frame.Close();
                         state->frame = std::move(next);
                         if (state->readyEvent) {
@@ -155,6 +182,7 @@ struct CaptureSession {
                 } catch (...) {}
             });
             subscribed = true;
+            paused = false;
             session.StartCapture();
             return true;
         } catch (...) {
@@ -440,6 +468,9 @@ struct SourceState {
     DWORD pid = 0;
     bool allowed = false;
     bool desiredAllowed = false;
+    bool printWindowPreferred = true;
+    bool printWindowFailed = false;
+    Clock::time_point lastPrintWindowAt{};
     PreviewImage last;
     PreviewImage icon;
     std::unique_ptr<CaptureSession> capture;
@@ -559,6 +590,179 @@ void fixupNonUlwGdiPixels(std::vector<uint8_t>& pixels, bool isUlw, bool hasAlph
     }
 }
 
+struct ReusableDib {
+    HDC memDc = nullptr;
+    HBITMAP dib = nullptr;
+    void* bits = nullptr;
+    int width = 0;
+    int height = 0;
+
+    ~ReusableDib() { release(); }
+
+    void release() noexcept {
+        if (dib) { DeleteObject(dib); dib = nullptr; }
+        if (memDc) { DeleteDC(memDc); memDc = nullptr; }
+        bits = nullptr;
+        width = 0;
+        height = 0;
+    }
+
+    bool ensure(int w, int h) noexcept {
+        if (w <= 0 || h <= 0) return false;
+        if (dib && memDc && bits && width == w && height == h) {
+            return true;
+        }
+        if (dib) { DeleteObject(dib); dib = nullptr; bits = nullptr; }
+        if (!memDc) memDc = CreateCompatibleDC(nullptr);
+        if (!memDc) {
+            release();
+            return false;
+        }
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        dib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits) {
+            release();
+            return false;
+        }
+        width = w;
+        height = h;
+        return true;
+    }
+};
+
+struct PwCaptureResult {
+    bool ok = false;
+    bool unchanged = false;
+    bool unsupported = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t hash = 0;
+    std::vector<uint8_t> pixels;
+};
+
+PwCaptureResult capturePrintWindowToCpu(
+    HWND hwnd,
+    ReusableDib& dib,
+    std::vector<uint8_t>& scratch,
+    bool hasPrevHash,
+    uint64_t prevHash,
+    uint32_t prevW,
+    uint32_t prevH) {
+    PwCaptureResult out{};
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsHungAppWindow(hwnd)) {
+        return out;
+    }
+    DWORD affinity = WDA_NONE;
+    if (GetWindowDisplayAffinity(hwnd, &affinity) && affinity != WDA_NONE) {
+        out.unsupported = true;
+        return out;
+    }
+    // Hung-window isolation: probe responsiveness before calling PrintWindow.
+    DWORD_PTR pingRes = 0;
+    if (!SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &pingRes)) {
+        return out;
+    }
+    bool isUlw = false;
+    bool hasColorKey = false;
+    COLORREF keyColor = 0;
+    BYTE lwaAlpha = 255;
+    queryWindowLwaInfo(hwnd, isUlw, hasColorKey, keyColor, lwaAlpha);
+    if (isUlw) {
+        out.unsupported = true;
+        return out;
+    }
+
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr) || wr.right <= wr.left || wr.bottom <= wr.top) return out;
+    const int fullW = wr.right - wr.left;
+    const int fullH = wr.bottom - wr.top;
+
+    RECT ext = wr;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext))) ||
+        ext.right <= ext.left || ext.bottom <= ext.top) {
+        ext = wr;
+    }
+    const int cropX = std::clamp<int>(ext.left - wr.left, 0, fullW - 1);
+    const int cropY = std::clamp<int>(ext.top - wr.top, 0, fullH - 1);
+    const int cropW = std::clamp<int>(ext.right - ext.left, 1, fullW - cropX);
+    const int cropH = std::clamp<int>(ext.bottom - ext.top, 1, fullH - cropY);
+
+    if (!dib.ensure(fullW, fullH)) return out;
+
+    std::memset(dib.bits, 0, static_cast<size_t>(fullW) * static_cast<size_t>(fullH) * 4u);
+    HGDIOBJ oldBmp = SelectObject(dib.memDc, dib.dib);
+    const BOOL pwOk = PrintWindow(hwnd, dib.memDc, 0x00000002 /*PW_RENDERFULLCONTENT*/);
+    SelectObject(dib.memDc, oldBmp);
+
+    if (!pwOk) {
+        out.unsupported = true;
+        return out;
+    }
+
+    const auto* srcBytes = static_cast<const uint8_t*>(dib.bits);
+    const size_t dstStride = static_cast<size_t>(cropW) * 4u;
+    scratch.resize(dstStride * static_cast<size_t>(cropH));
+    for (int y = 0; y < cropH; ++y) {
+        const uint8_t* srcRow = srcBytes +
+            (static_cast<size_t>(cropY + y) * static_cast<size_t>(fullW) + static_cast<size_t>(cropX)) * 4u;
+        std::memcpy(scratch.data() + static_cast<size_t>(y) * dstStride, srcRow, dstStride);
+    }
+    bool anyNonZero = false;
+    const size_t step = std::max<size_t>(4u, (scratch.size() / 4096u) & ~size_t(3u));
+    for (size_t i = 0; i + 3 < scratch.size(); i += step) {
+        if (scratch[i + 0] != 0 || scratch[i + 1] != 0 ||
+            scratch[i + 2] != 0 || scratch[i + 3] != 0) {
+            anyNonZero = true;
+            break;
+        }
+    }
+    if (!anyNonZero) {
+        out.unsupported = true;
+        return out;
+    }
+
+    // PrintWindow renders GDI surfaces with un-premultiplied/zero alpha in solid FillRect regions even if a title bar sets alpha=255.
+    fixupNonUlwGdiPixels(scratch, false, false, hasColorKey, keyColor);
+    const uint64_t h = hashBgraPixels(scratch);
+    const uint32_t w32 = static_cast<uint32_t>(cropW);
+    const uint32_t h32 = static_cast<uint32_t>(cropH);
+    out.ok = true;
+    out.width = w32;
+    out.height = h32;
+    out.hash = h;
+    if (hasPrevHash && h == prevHash && w32 == prevW && h32 == prevH) {
+        out.unchanged = true;
+        return out;
+    }
+    out.pixels = scratch;
+    return out;
+}
+
+struct PwTarget {
+    DWORD pid = 0;
+    bool hasFrame = false;
+    bool hasHash = false;
+    uint64_t lastHash = 0;
+    uint32_t lastW = 0;
+    uint32_t lastH = 0;
+    Clock::time_point nextDue{};
+};
+
+struct PwReadyFrame {
+    DWORD pid = 0;
+    bool failed = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t hash = 0;
+    std::vector<uint8_t> pixels;
+};
+
 } // namespace
 
 struct CaptureService::Impl {
@@ -571,6 +775,15 @@ struct CaptureService::Impl {
     std::shared_ptr<Notifications> notifications = std::make_shared<Notifications>();
     std::thread dispatcher;
     bool sourcesChanged = false;
+
+    std::mutex pwMutex;
+    std::condition_variable pwCv;
+    bool pwStop = false;
+    uint64_t pwTargetsGen = 0;
+    std::atomic<bool> interactionBusy{ false };
+    std::unordered_map<HWND, PwTarget> pwTargets;
+    std::unordered_map<HWND, PwReadyFrame> pwReady;
+    std::thread pwWorker;
 
     Impl(ID3D11Device* gpu, HWND window, UINT message) : device(gpu) {
         if (!gpu) throw std::invalid_argument("CaptureService requires a D3D11 device");
@@ -587,9 +800,19 @@ struct CaptureService::Impl {
         notifications->window = window;
         notifications->message = message;
         dispatcher = std::thread([state = notifications] { state->dispatch(); });
+        pwWorker = std::thread([this] { pwWorkerMain(); });
     }
 
     ~Impl() {
+        {
+            std::lock_guard lock(pwMutex);
+            pwStop = true;
+            pwTargets.clear();
+            pwReady.clear();
+            ++pwTargetsGen;
+        }
+        pwCv.notify_all();
+        if (pwWorker.joinable()) pwWorker.join();
         {
             std::lock_guard lock(notifications->mutex);
             notifications->stopped = true;
@@ -599,6 +822,156 @@ struct CaptureService::Impl {
         exeIconCache.clear();
         std::vector<uint8_t>().swap(sharedScratch);
         if (dispatcher.joinable()) dispatcher.join();
+    }
+
+    void pwWorkerMain() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        ReusableDib dib;
+        std::vector<uint8_t> scratch;
+        Clock::time_point nextGlobalSlot{};
+
+        while (true) {
+            HWND pickHwnd = nullptr;
+            PwTarget pickTarget{};
+            size_t targetCount = 0;
+            {
+                std::unique_lock lock(pwMutex);
+                for (;;) {
+                    if (pwStop) {
+                        lock.unlock();
+                        dib.release();
+                        std::vector<uint8_t>().swap(scratch);
+                        return;
+                    }
+                    if (pwTargets.empty()) {
+                        lock.unlock();
+                        dib.release();
+                        if (scratch.capacity() > 4u * 1024u * 1024u) {
+                            std::vector<uint8_t>().swap(scratch);
+                        }
+                        lock.lock();
+                        pwCv.wait(lock, [&] { return pwStop || !pwTargets.empty(); });
+                        continue;
+                    }
+
+                    const bool busy = interactionBusy.load(std::memory_order_acquire);
+                    const auto now = Clock::now();
+                    targetCount = pwTargets.size();
+
+                    HWND firstMissing = nullptr;
+                    Clock::time_point bestMissingDue = Clock::time_point::max();
+                    HWND earliestDue = nullptr;
+                    Clock::time_point bestRefreshDue = Clock::time_point::max();
+
+                    for (const auto& [hw, tgt] : pwTargets) {
+                        if (!tgt.hasFrame) {
+                            if (!firstMissing || tgt.nextDue < bestMissingDue) {
+                                firstMissing = hw;
+                                bestMissingDue = tgt.nextDue;
+                            }
+                        } else if (!busy) {
+                            if (!earliestDue || tgt.nextDue < bestRefreshDue) {
+                                earliestDue = hw;
+                                bestRefreshDue = tgt.nextDue;
+                            }
+                        }
+                    }
+
+                    const uint64_t waitGen = pwTargetsGen;
+                    if (firstMissing) {
+                        if (now >= bestMissingDue) {
+                            pickHwnd = firstMissing;
+                            pickTarget = pwTargets[firstMissing];
+                            break;
+                        }
+                        pwCv.wait_until(lock, bestMissingDue, [&] {
+                            return pwStop || pwTargets.empty() || pwTargetsGen != waitGen;
+                        });
+                        continue;
+                    }
+
+                    if (busy) {
+                        // All visible cards already have a cached frame and the user is actively scrolling/animating:
+                        // stay parked until the animation finishes so DWM/GPU never contend with 160 Hz scroll.
+                        pwCv.wait(lock, [&] {
+                            return pwStop || pwTargets.empty() || pwTargetsGen != waitGen ||
+                                !interactionBusy.load(std::memory_order_acquire);
+                        });
+                        continue;
+                    }
+
+                    if (earliestDue) {
+                        const auto wakeAt = std::max(bestRefreshDue, nextGlobalSlot);
+                        if (now >= wakeAt) {
+                            pickHwnd = earliestDue;
+                            pickTarget = pwTargets[earliestDue];
+                            break;
+                        }
+                        pwCv.wait_until(lock, wakeAt, [&] {
+                            return pwStop || pwTargets.empty() || pwTargetsGen != waitGen ||
+                                interactionBusy.load(std::memory_order_acquire);
+                        });
+                        continue;
+                    }
+
+                    pwCv.wait(lock, [&] { return pwStop || pwTargetsGen != waitGen; });
+                }
+            }
+
+            if (!matchesSource({ pickHwnd, pickTarget.pid, true })) {
+                std::lock_guard lock(pwMutex);
+                pwTargets.erase(pickHwnd);
+                continue;
+            }
+
+            PwCaptureResult res = capturePrintWindowToCpu(
+                pickHwnd, dib, scratch,
+                pickTarget.hasHash, pickTarget.lastHash, pickTarget.lastW, pickTarget.lastH);
+
+            const auto doneNow = Clock::now();
+            const int perWindowMs = std::max<int>(500, static_cast<int>(targetCount) * 110);
+            nextGlobalSlot = doneNow + std::chrono::milliseconds(55);
+
+            bool shouldNotify = false;
+            {
+                std::lock_guard lock(pwMutex);
+                auto it = pwTargets.find(pickHwnd);
+                if (it != pwTargets.end() && it->second.pid == pickTarget.pid) {
+                    if (res.ok) {
+                        it->second.hasFrame = true;
+                        it->second.nextDue = doneNow + std::chrono::milliseconds(perWindowMs);
+                        if (!res.unchanged) {
+                            it->second.hasHash = true;
+                            it->second.lastHash = res.hash;
+                            it->second.lastW = res.width;
+                            it->second.lastH = res.height;
+                            PwReadyFrame rf{};
+                            rf.pid = pickTarget.pid;
+                            rf.failed = false;
+                            rf.width = res.width;
+                            rf.height = res.height;
+                            rf.hash = res.hash;
+                            rf.pixels = std::move(res.pixels);
+                            pwReady[pickHwnd] = std::move(rf);
+                            shouldNotify = true;
+                        }
+                    } else if (res.unsupported && !it->second.hasFrame) {
+                        PwReadyFrame rf{};
+                        rf.pid = pickTarget.pid;
+                        rf.failed = true;
+                        pwReady[pickHwnd] = std::move(rf);
+                        pwTargets.erase(it);
+                        shouldNotify = true;
+                    } else {
+                        it->second.nextDue = doneNow + std::chrono::milliseconds(perWindowMs);
+                    }
+                }
+            }
+
+            if (shouldNotify && notifications) {
+                notifications->changed();
+            }
+        }
     }
 
     bool uploadTextureToSource(SourceState& source, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels, uint64_t hash) {
@@ -636,89 +1009,24 @@ struct CaptureService::Impl {
         return true;
     }
 
-    bool captureViaPrintWindow(HWND hwnd, SourceState& source) {
-        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsHungAppWindow(hwnd)) return false;
-        // Hung-window isolation: probe responsiveness before calling synchronous PrintWindow on UI thread.
-        DWORD_PTR pingRes = 0;
-        if (!SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &pingRes)) {
-            return false;
-        }
-        bool isUlw = false;
-        bool hasColorKey = false;
-        COLORREF keyColor = 0;
-        BYTE lwaAlpha = 255;
-        queryWindowLwaInfo(hwnd, isUlw, hasColorKey, keyColor, lwaAlpha);
-        if (isUlw) return false;
-
-        RECT wr{};
-        if (!GetWindowRect(hwnd, &wr) || wr.right <= wr.left || wr.bottom <= wr.top) return false;
-        const int fullW = wr.right - wr.left;
-        const int fullH = wr.bottom - wr.top;
-
-        RECT ext = wr;
-        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext))) ||
-            ext.right <= ext.left || ext.bottom <= ext.top) {
-            ext = wr;
-        }
-        const int cropX = std::clamp<int>(ext.left - wr.left, 0, fullW - 1);
-        const int cropY = std::clamp<int>(ext.top - wr.top, 0, fullH - 1);
-        const int cropW = std::clamp<int>(ext.right - ext.left, 1, fullW - cropX);
-        const int cropH = std::clamp<int>(ext.bottom - ext.top, 1, fullH - cropY);
-
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = fullW;
-        bmi.bmiHeader.biHeight = -fullH;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
-        void* bitsVoid = nullptr;
-        HBITMAP dib = memDc ? CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bitsVoid, nullptr, 0) : nullptr;
-        if (!memDc || !dib || !bitsVoid) {
-            if (dib) DeleteObject(dib);
-            if (memDc) DeleteDC(memDc);
-            if (screenDc) ReleaseDC(nullptr, screenDc);
-            return false;
-        }
-
-        std::memset(bitsVoid, 0, static_cast<size_t>(fullW) * static_cast<size_t>(fullH) * 4u);
-        HGDIOBJ oldBmp = SelectObject(memDc, dib);
-        const BOOL pwOk = PrintWindow(hwnd, memDc, 0x00000002 /*PW_RENDERFULLCONTENT*/);
-        SelectObject(memDc, oldBmp);
-
+    bool captureViaPrintWindow(HWND hwnd, SourceState& source, bool* outCaptureOk = nullptr) {
+        if (outCaptureOk) *outCaptureOk = false;
+        ReusableDib localDib;
+        const bool hasPrev = source.hasPixelsHash && source.last.texture && source.last.srv;
+        PwCaptureResult res = capturePrintWindowToCpu(
+            hwnd, localDib, sharedScratch,
+            hasPrev, source.pixelsHash, source.last.width, source.last.height);
+        localDib.release();
         bool uploaded = false;
-        if (pwOk) {
-            const auto* srcBytes = static_cast<const uint8_t*>(bitsVoid);
-            const size_t dstStride = static_cast<size_t>(cropW) * 4u;
-            sharedScratch.resize(dstStride * static_cast<size_t>(cropH));
-            for (int y = 0; y < cropH; ++y) {
-                const uint8_t* srcRow = srcBytes + (static_cast<size_t>(cropY + y) * static_cast<size_t>(fullW) + static_cast<size_t>(cropX)) * 4u;
-                std::memcpy(sharedScratch.data() + static_cast<size_t>(y) * dstStride, srcRow, dstStride);
-            }
-            bool anyNonZero = false;
-            const size_t step = std::max<size_t>(4u, (sharedScratch.size() / 4096u) & ~size_t(3u));
-            for (size_t i = 0; i + 3 < sharedScratch.size(); i += step) {
-                if (sharedScratch[i + 0] != 0 || sharedScratch[i + 1] != 0 ||
-                    sharedScratch[i + 2] != 0 || sharedScratch[i + 3] != 0) {
-                    anyNonZero = true;
-                    break;
-                }
-            }
-            if (anyNonZero) {
-                // PrintWindow renders GDI surfaces with un-premultiplied/zero alpha in solid FillRect regions even if a title bar sets alpha=255.
-                fixupNonUlwGdiPixels(sharedScratch, false, false, hasColorKey, keyColor);
-                source.gpuFastPathConfirmed = false;
-                const uint64_t h = hashBgraPixels(sharedScratch);
-                uploaded = uploadTextureToSource(source, static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH), sharedScratch, h);
+        if (res.ok) {
+            source.gpuFastPathConfirmed = false;
+            if (res.unchanged) {
+                if (outCaptureOk) *outCaptureOk = true;
+            } else {
+                uploaded = uploadTextureToSource(source, res.width, res.height, res.pixels, res.hash);
+                if (outCaptureOk) *outCaptureOk = uploaded;
             }
         }
-
-        DeleteObject(dib);
-        DeleteDC(memDc);
-        if (screenDc) ReleaseDC(nullptr, screenDc);
         // Release large 4K scratch memory right after one-shot PrintWindow upload so idle RAM stays lean.
         if (sharedScratch.capacity() > 4u * 1024u * 1024u) {
             std::vector<uint8_t>().swap(sharedScratch);
@@ -740,95 +1048,98 @@ struct CaptureService::Impl {
             if (size.Width <= 0 || size.Height <= 0) { frame.Close(); return false; }
             const uint32_t width = static_cast<uint32_t>(size.Width);
             const uint32_t height = static_cast<uint32_t>(size.Height);
-            auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-            ComPtr<ID3D11Texture2D> captured;
-            winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(&captured)));
-            D3D11_TEXTURE2D_DESC incoming{};
-            captured->GetDesc(&incoming);
-            // The first resized frame may still use the old pool surface.
-            const bool fitsSurface = width <= incoming.Width && height <= incoming.Height;
-            if (fitsSurface) {
-                bool isUlw = false;
-                bool hasColorKey = false;
-                COLORREF keyColor = 0;
-                BYTE lwaAlpha = 255;
-                queryWindowLwaInfo(hwnd, isUlw, hasColorKey, keyColor, lwaAlpha);
+            bool fitsSurface = false;
+            {
+                auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                ComPtr<ID3D11Texture2D> captured;
+                winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(&captured)));
+                D3D11_TEXTURE2D_DESC incoming{};
+                captured->GetDesc(&incoming);
+                // The first resized frame may still use the old pool surface.
+                fitsSurface = width <= incoming.Width && height <= incoming.Height;
+                if (fitsSurface) {
+                    bool isUlw = false;
+                    bool hasColorKey = false;
+                    COLORREF keyColor = 0;
+                    BYTE lwaAlpha = 255;
+                    queryWindowLwaInfo(hwnd, isUlw, hasColorKey, keyColor, lwaAlpha);
 
-                const bool sizeMatches = source.last.texture && source.last.srv &&
-                    source.last.width == width && source.last.height == height;
-                if (!sizeMatches) {
-                    source.gpuFastPathConfirmed = false;
-                }
-                const bool fastGpuCopy = source.gpuFastPathConfirmed && !isUlw && !hasColorKey &&
-                    lwaAlpha == 255 && sizeMatches &&
-                    incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
-                if (fastGpuCopy) {
-                    const D3D11_BOX box{ 0, 0, 0, width, height, 1 };
-                    context->CopySubresourceRegion(source.last.texture.Get(), 0, 0, 0, 0, captured.Get(), 0, &box);
-                    context->GenerateMips(source.last.srv.Get());
-                    ++source.stats.frameSeq;
-                    changed = true;
-                } else {
-                    if (!source.staging || source.stagingWidth != width || source.stagingHeight != height) {
-                        D3D11_TEXTURE2D_DESC desc{};
-                        desc.Width = width;
-                        desc.Height = height;
-                        desc.MipLevels = desc.ArraySize = 1;
-                        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                        desc.SampleDesc.Count = 1;
-                        desc.Usage = D3D11_USAGE_STAGING;
-                        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        source.staging.Reset();
-                        source.stagingWidth = 0;
-                        source.stagingHeight = 0;
-                        winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, &source.staging));
-                        source.stagingWidth = width;
-                        source.stagingHeight = height;
+                    const bool sizeMatches = source.last.texture && source.last.srv &&
+                        source.last.width == width && source.last.height == height;
+                    if (!sizeMatches) {
+                        source.gpuFastPathConfirmed = false;
                     }
-                    const D3D11_BOX box{ 0, 0, 0, width, height, 1 };
-                    context->CopySubresourceRegion(source.staging.Get(), 0, 0, 0, 0, captured.Get(), 0, &box);
-                    D3D11_MAPPED_SUBRESOURCE mapped{};
-                    winrt::check_hresult(context->Map(source.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
-                    const size_t stride = static_cast<size_t>(width) * 4;
-                    sharedScratch.resize(stride * height);
-                    for (uint32_t y = 0; y < height; ++y)
-                        std::memcpy(sharedScratch.data() + y * stride,
-                            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, stride);
-                    context->Unmap(source.staging.Get(), 0);
-
-                    // Reject an empty transparent frame, but preserve valid opaque black content and non-ULW GDI/LWA frames.
-                    bool hasAlpha = false;
-                    bool hasRgb = false;
-                    bool needsCpuFixup = false;
-                    const size_t step = std::max<size_t>(4u, (sharedScratch.size() / 4096u) & ~size_t(3u));
-                    for (size_t i = 0; i + 3 < sharedScratch.size(); i += step) {
-                        const uint8_t a = sharedScratch[i + 3];
-                        if (a != 0) hasAlpha = true;
-                        if (sharedScratch[i + 0] != 0 || sharedScratch[i + 1] != 0 || sharedScratch[i + 2] != 0) {
-                            hasRgb = true;
+                    const bool fastGpuCopy = source.gpuFastPathConfirmed && !isUlw && !hasColorKey &&
+                        lwaAlpha == 255 && sizeMatches &&
+                        incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+                    if (fastGpuCopy) {
+                        const D3D11_BOX box{ 0, 0, 0, width, height, 1 };
+                        context->CopySubresourceRegion(source.last.texture.Get(), 0, 0, 0, 0, captured.Get(), 0, &box);
+                        context->GenerateMips(source.last.srv.Get());
+                        ++source.stats.frameSeq;
+                        changed = true;
+                    } else {
+                        if (!source.staging || source.stagingWidth != width || source.stagingHeight != height) {
+                            D3D11_TEXTURE2D_DESC desc{};
+                            desc.Width = width;
+                            desc.Height = height;
+                            desc.MipLevels = desc.ArraySize = 1;
+                            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                            desc.SampleDesc.Count = 1;
+                            desc.Usage = D3D11_USAGE_STAGING;
+                            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                            source.staging.Reset();
+                            source.stagingWidth = 0;
+                            source.stagingHeight = 0;
+                            winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, &source.staging));
+                            source.stagingWidth = width;
+                            source.stagingHeight = height;
                         }
-                    }
-                    if (!isUlw && (!hasAlpha && hasRgb)) {
-                        fixupNonUlwGdiPixels(sharedScratch, false, false, hasColorKey, keyColor);
-                        hasAlpha = true;
-                        needsCpuFixup = true;
-                    } else if (!isUlw && hasColorKey) {
-                        fixupNonUlwGdiPixels(sharedScratch, false, true, true, keyColor);
-                        needsCpuFixup = true;
-                    }
-                    if (hasAlpha) {
-                        const uint64_t nextHash = hashBgraPixels(sharedScratch);
-                        if (!source.hasPixelsHash || nextHash != source.pixelsHash ||
-                            source.last.width != width || source.last.height != height) {
-                            changed = uploadTextureToSource(source, width, height, sharedScratch, nextHash);
-                            if (changed) {
-                                // On Windows 11, rounded DWM corners have alpha=0 at (0,0), so check maxAlpha==255
-                                // and !needsCpuFixup rather than minAlpha==255 to enable the zero-stall GPU fast path.
-                                if (!isUlw && !hasColorKey && lwaAlpha == 255 && !needsCpuFixup &&
-                                    incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
-                                    source.stats.maxAlpha == 255) {
-                                    source.gpuFastPathConfirmed = true;
-                                    source.releaseStagingBuffers();
+                        const D3D11_BOX box{ 0, 0, 0, width, height, 1 };
+                        context->CopySubresourceRegion(source.staging.Get(), 0, 0, 0, 0, captured.Get(), 0, &box);
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        winrt::check_hresult(context->Map(source.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+                        const size_t stride = static_cast<size_t>(width) * 4;
+                        sharedScratch.resize(stride * height);
+                        for (uint32_t y = 0; y < height; ++y)
+                            std::memcpy(sharedScratch.data() + y * stride,
+                                static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, stride);
+                        context->Unmap(source.staging.Get(), 0);
+
+                        // Reject an empty transparent frame, but preserve valid opaque black content and non-ULW GDI/LWA frames.
+                        bool hasAlpha = false;
+                        bool hasRgb = false;
+                        bool needsCpuFixup = false;
+                        const size_t step = std::max<size_t>(4u, (sharedScratch.size() / 4096u) & ~size_t(3u));
+                        for (size_t i = 0; i + 3 < sharedScratch.size(); i += step) {
+                            const uint8_t a = sharedScratch[i + 3];
+                            if (a != 0) hasAlpha = true;
+                            if (sharedScratch[i + 0] != 0 || sharedScratch[i + 1] != 0 || sharedScratch[i + 2] != 0) {
+                                hasRgb = true;
+                            }
+                        }
+                        if (!isUlw && (!hasAlpha && hasRgb)) {
+                            fixupNonUlwGdiPixels(sharedScratch, false, false, hasColorKey, keyColor);
+                            hasAlpha = true;
+                            needsCpuFixup = true;
+                        } else if (!isUlw && hasColorKey) {
+                            fixupNonUlwGdiPixels(sharedScratch, false, true, true, keyColor);
+                            needsCpuFixup = true;
+                        }
+                        if (hasAlpha) {
+                            const uint64_t nextHash = hashBgraPixels(sharedScratch);
+                            if (!source.hasPixelsHash || nextHash != source.pixelsHash ||
+                                source.last.width != width || source.last.height != height) {
+                                changed = uploadTextureToSource(source, width, height, sharedScratch, nextHash);
+                                if (changed) {
+                                    // On Windows 11, rounded DWM corners have alpha=0 at (0,0), so check maxAlpha==255
+                                    // and !needsCpuFixup rather than minAlpha==255 to enable the zero-stall GPU fast path.
+                                    if (!isUlw && !hasColorKey && lwaAlpha == 255 && !needsCpuFixup &&
+                                        incoming.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                                        source.stats.maxAlpha == 255) {
+                                        source.gpuFastPathConfirmed = true;
+                                        source.releaseStagingBuffers();
+                                    }
                                 }
                             }
                         }
@@ -837,7 +1148,14 @@ struct CaptureService::Impl {
             }
             frame.Close();
             frame = nullptr;
-            if (source.capture->size.Width != size.Width || source.capture->size.Height != size.Height) {
+            // Only Recreate the WGC pool when content actually grew larger than the backing surface;
+            // shrinking/same-size frames are already cropped cleanly by CopySubresourceRegion and avoiding
+            // unnecessary Recreate() eliminates AMD WDDM shared-surface Dedicated VRAM accumulation.
+            if (!fitsSurface && (size.Width > source.capture->size.Width || size.Height > source.capture->size.Height)) {
+                winrt::Windows::Graphics::SizeInt32 nextSize{
+                    std::max(source.capture->size.Width, size.Width),
+                    std::max(source.capture->size.Height, size.Height)
+                };
                 // Release a callback's queued old-pool frame before rebuilding the pool.
                 {
                     std::lock_guard lock(source.capture->pending->mutex);
@@ -845,8 +1163,8 @@ struct CaptureService::Impl {
                     if (source.capture->pending->frame) source.capture->pending->frame.Close();
                     source.capture->pending->frame = nullptr;
                 }
-                source.capture->pool.Recreate(rtDevice, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
-                source.capture->size = size;
+                source.capture->pool.Recreate(rtDevice, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, nextSize);
+                source.capture->size = nextSize;
                 {
                     std::lock_guard lock(source.capture->pending->mutex);
                     source.capture->pending->recreating = false;
@@ -888,11 +1206,25 @@ void CaptureService::setSources(std::span<const CaptureSource> sources) {
         const bool allowed = requested.captureAllowed && IsWindowVisible(requested.hwnd) && !IsIconic(requested.hwnd);
         state.desiredAllowed = allowed;
         if (!allowed) {
-            state.capture.reset();
+            // Park any fallback WGC session instead of destroying/recreating its frame pool on every strip hide/show
+            // (Windows 11 + AMD WDDM leaks ~32-64 MB Dedicated VRAM per WGC pool Close/Recreate).
+            if (state.capture) {
+                state.capture->setPaused(true);
+            }
             state.releaseStagingBuffers();
             state.allowed = false;
             state.retryBackoffMs = 500;
             state.nextRetryAt = Clock::time_point{};
+            continue;
+        }
+        if (state.capture) {
+            state.capture->setPaused(false);
+            state.allowed = true;
+            continue;
+        }
+        if (state.printWindowPreferred && !state.printWindowFailed) {
+            // Never run synchronous PrintWindow on the UI animation thread: hand off to pwWorker_ below.
+            state.allowed = true;
             continue;
         }
         if (!state.capture && (!state.allowed || inserted || now >= state.nextRetryAt)) {
@@ -915,15 +1247,58 @@ void CaptureService::setSources(std::span<const CaptureSource> sources) {
             impl_->sourcesChanged = true;
         } else ++it;
     }
+
     bool anyActiveSession = false;
-    for (const auto& [hwnd, state] : impl_->sources) {
-        (void)hwnd;
-        if (state.capture) {
-            anyActiveSession = true;
-            break;
+    bool anyActivePrintWindow = false;
+    bool pwChanged = false;
+    {
+        std::lock_guard lock(impl_->pwMutex);
+        std::unordered_set<HWND> activePw;
+        activePw.reserve(impl_->sources.size());
+        int staggerIdx = 0;
+        for (const auto& [hwnd, state] : impl_->sources) {
+            if (state.capture && !state.capture->paused) {
+                anyActiveSession = true;
+            }
+            if (state.desiredAllowed && !state.capture && state.printWindowPreferred && !state.printWindowFailed) {
+                anyActivePrintWindow = true;
+                activePw.insert(hwnd);
+                auto it = impl_->pwTargets.find(hwnd);
+                if (it == impl_->pwTargets.end() || it->second.pid != state.pid) {
+                    PwTarget tgt{};
+                    tgt.pid = state.pid;
+                    tgt.hasFrame = static_cast<bool>(state.last);
+                    tgt.hasHash = state.hasPixelsHash && static_cast<bool>(state.last);
+                    tgt.lastHash = state.pixelsHash;
+                    tgt.lastW = state.last.width;
+                    tgt.lastH = state.last.height;
+                    tgt.nextDue = tgt.hasFrame
+                        ? (now + std::chrono::milliseconds(180 + staggerIdx * 60))
+                        : now;
+                    ++staggerIdx;
+                    impl_->pwTargets[hwnd] = tgt;
+                    pwChanged = true;
+                }
+            }
+        }
+        for (auto it = impl_->pwTargets.begin(); it != impl_->pwTargets.end();) {
+            if (!activePw.contains(it->first)) {
+                impl_->pwReady.erase(it->first);
+                it = impl_->pwTargets.erase(it);
+                pwChanged = true;
+            } else {
+                ++it;
+            }
+        }
+        if (pwChanged) {
+            ++impl_->pwTargetsGen;
         }
     }
-    if (!anyActiveSession) {
+    if (pwChanged) {
+        impl_->pwCv.notify_one();
+    }
+
+    if (!anyActiveSession && !anyActivePrintWindow) {
         if (impl_->sharedScratch.capacity() > 4u * 1024u * 1024u) {
             std::vector<uint8_t>().swap(impl_->sharedScratch);
         }
@@ -932,6 +1307,17 @@ void CaptureService::setSources(std::span<const CaptureSource> sources) {
         if (impl_->device && SUCCEEDED(impl_->device.As(&dxgi3)) && dxgi3) {
             dxgi3->Trim();
         }
+    }
+}
+
+void CaptureService::setInteractionBusy(bool busy) noexcept {
+    const bool prev = impl_->interactionBusy.exchange(busy, std::memory_order_acq_rel);
+    if (prev && !busy) {
+        {
+            std::lock_guard lock(impl_->pwMutex);
+            ++impl_->pwTargetsGen;
+        }
+        impl_->pwCv.notify_one();
     }
 }
 
@@ -945,13 +1331,65 @@ bool CaptureService::update(std::vector<HWND>* updatedHwnds, bool* outSourcesCha
     if (outSourcesChanged) *outSourcesChanged = srcChanged;
     bool changed = srcChanged;
     const auto now = Clock::now();
+
+    // Drain ready PrintWindow frames produced off the UI thread.
+    // While actively scrolling/animating, upload at most 1 ready frame per tick so 4K uploads cannot stall 160 Hz frames.
+    std::vector<std::pair<HWND, PwReadyFrame>> readyBatch;
+    bool moreReadyPending = false;
+    {
+        const bool busy = impl_->interactionBusy.load(std::memory_order_acquire);
+        std::lock_guard lock(impl_->pwMutex);
+        if (!impl_->pwReady.empty()) {
+            if (busy && impl_->pwReady.size() > 1) {
+                auto it = impl_->pwReady.begin();
+                readyBatch.emplace_back(it->first, std::move(it->second));
+                impl_->pwReady.erase(it);
+                moreReadyPending = !impl_->pwReady.empty();
+            } else {
+                readyBatch.reserve(impl_->pwReady.size());
+                for (auto& [hw, rf] : impl_->pwReady) {
+                    readyBatch.emplace_back(hw, std::move(rf));
+                }
+                impl_->pwReady.clear();
+            }
+        }
+    }
+
+    for (auto& [hw, rf] : readyBatch) {
+        auto it = impl_->sources.find(hw);
+        if (it == impl_->sources.end() || it->second.pid != rf.pid) continue;
+        auto& state = it->second;
+        if (rf.failed) {
+            if (!state.last) {
+                state.printWindowFailed = true;
+                state.printWindowPreferred = false;
+                state.nextRetryAt = now;
+            }
+            continue;
+        }
+        if (!rf.pixels.empty() && rf.width > 0 && rf.height > 0) {
+            state.gpuFastPathConfirmed = false;
+            if (!state.hasPixelsHash || rf.hash != state.pixelsHash ||
+                state.last.width != rf.width || state.last.height != rf.height) {
+                if (impl_->uploadTextureToSource(state, rf.width, rf.height, rf.pixels, rf.hash)) {
+                    state.lastPrintWindowAt = now;
+                    changed = true;
+                    if (updatedHwnds) updatedHwnds->push_back(hw);
+                }
+            }
+        }
+    }
+
+    bool erasedPwTarget = false;
     for (auto& [hwnd, state] : impl_->sources) {
         if (!matchesSource({ hwnd, state.pid, state.allowed })) {
             state.capture.reset();
             state.allowed = false;
+            state.desiredAllowed = false;
+            erasedPwTarget = true;
             continue;
         }
-        if (state.desiredAllowed && !state.capture &&
+        if (state.desiredAllowed && !state.capture && state.printWindowFailed &&
             state.nextRetryAt != Clock::time_point{} && now >= state.nextRetryAt &&
             IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
             auto session = std::make_unique<CaptureSession>();
@@ -970,9 +1408,26 @@ bool CaptureService::update(std::vector<HWND>* updatedHwnds, bool* outSourcesCha
             if (updatedHwnds) updatedHwnds->push_back(hwnd);
         }
     }
+    if (erasedPwTarget) {
+        std::lock_guard lock(impl_->pwMutex);
+        for (auto it = impl_->pwTargets.begin(); it != impl_->pwTargets.end();) {
+            auto sIt = impl_->sources.find(it->first);
+            if (sIt == impl_->sources.end() || !sIt->second.desiredAllowed) {
+                impl_->pwReady.erase(it->first);
+                it = impl_->pwTargets.erase(it);
+                ++impl_->pwTargetsGen;
+            } else {
+                ++it;
+            }
+        }
+        impl_->pwCv.notify_one();
+    }
     {
         std::lock_guard lock(impl_->notifications->mutex);
         impl_->notifications->posted = false;
+        if (moreReadyPending) {
+            impl_->notifications->dirty = true;
+        }
     }
     impl_->notifications->wake.notify_one();
     return changed;
@@ -993,9 +1448,25 @@ bool CaptureService::captureSnapshotNow(HWND hwnd, DWORD pid, DWORD timeoutMs) {
         if (state.last) return true;
     }
 
-    // Fast path (< 1.5 ms): synchronous PrintWindow(PW_RENDERFULLCONTENT) for non-ULW windows.
+    // Fast path (< 1.5 ms, 0 WGC VRAM leak): synchronous PrintWindow(PW_RENDERFULLCONTENT) for explicit one-shot snapshots.
     // Works even when the window is stationary or occluded behind the stage window at startup.
-    if (impl_->captureViaPrintWindow(hwnd, state) && state.last) {
+    bool pwOk = false;
+    impl_->captureViaPrintWindow(hwnd, state, &pwOk);
+    if (pwOk && state.last) {
+        const auto now = Clock::now();
+        state.lastPrintWindowAt = now;
+        {
+            std::lock_guard lock(impl_->pwMutex);
+            auto it = impl_->pwTargets.find(hwnd);
+            if (it != impl_->pwTargets.end() && it->second.pid == pid) {
+                it->second.hasFrame = true;
+                it->second.hasHash = state.hasPixelsHash;
+                it->second.lastHash = state.pixelsHash;
+                it->second.lastW = state.last.width;
+                it->second.lastH = state.last.height;
+                it->second.nextDue = now + std::chrono::milliseconds(500);
+            }
+        }
         return true;
     }
 
@@ -1007,18 +1478,24 @@ bool CaptureService::captureSnapshotNow(HWND hwnd, DWORD pid, DWORD timeoutMs) {
 
     auto tempSession = std::make_unique<CaptureSession>();
     bool captured = false;
-    if (tempSession->start(impl_->rtDevice, hwnd, nullptr, ready)) {
+    if (tempSession->start(impl_->rtDevice, hwnd, impl_->notifications, ready)) {
         WaitForSingleObject(ready.get(), timeoutMs);
-        auto savedCapture = std::move(state.capture);
+        state.printWindowFailed = true;
+        state.printWindowPreferred = false;
+        {
+            std::lock_guard lock(impl_->pwMutex);
+            impl_->pwTargets.erase(hwnd);
+            impl_->pwReady.erase(hwnd);
+            ++impl_->pwTargetsGen;
+        }
         state.capture = std::move(tempSession);
         impl_->consume(hwnd, state);
-        if (state.capture) state.capture->stop();
-        state.capture = std::move(savedCapture);
-        if (!state.capture) {
-            state.releaseStagingBuffers();
-            if (impl_->sharedScratch.capacity() > 4u * 1024u * 1024u) {
-                std::vector<uint8_t>().swap(impl_->sharedScratch);
-            }
+        // Keep the WGC fallback session parked instead of tearing down & recreating on repeated snapshots.
+        if (state.capture && !state.desiredAllowed) {
+            state.capture->setPaused(true);
+        }
+        if (impl_->sharedScratch.capacity() > 4u * 1024u * 1024u) {
+            std::vector<uint8_t>().swap(impl_->sharedScratch);
         }
         captured = static_cast<bool>(state.last);
     }
@@ -1042,10 +1519,17 @@ CaptureFrameStats CaptureService::frameStats(HWND hwnd) const {
 
 bool CaptureService::hasActiveSession(HWND hwnd) const {
     const auto found = impl_->sources.find(hwnd);
-    return found != impl_->sources.end() && static_cast<bool>(found->second.capture);
+    return found != impl_->sources.end() && found->second.capture && !found->second.capture->paused;
 }
 
 void CaptureService::clear() {
+    {
+        std::lock_guard lock(impl_->pwMutex);
+        impl_->pwTargets.clear();
+        impl_->pwReady.clear();
+        ++impl_->pwTargetsGen;
+    }
+    impl_->pwCv.notify_one();
     impl_->sources.clear();
     impl_->exeIconCache.clear();
     std::vector<uint8_t>().swap(impl_->sharedScratch);

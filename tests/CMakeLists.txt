@@ -121,3 +121,9 @@ add_executable(StageDeckFullSpecUnitTests
     full_spec_unit_tests.cpp
 )
 target_link_libraries(StageDeckFullSpecUnitTests PRIVATE StageDeckCore StageDeckVisual)
+
+add_executable(StageDeckDrawerPerfBench
+    drawer_perf_bench.cpp
+)
+target_link_libraries(StageDeckDrawerPerfBench PRIVATE StageDeckCore StageDeckVisual)
+

@@ -1,6 +1,8 @@
 #include "visual/StripOverlay.h"
 
 #include "common/Logger.h"
+#include "common/PerfDiag.h"
+#include "common/AnimActivity.h"
 #include "visual/LiquidGlassSurface.h"
 
 #include <dwmapi.h>
@@ -361,7 +363,13 @@ bool StripOverlay::resizeOverlayToFit() {
     if (overlayShown_) {
         glass_ui::raiseTopBarAboveOverlay(topBarHwnd_, topBarPopupHwnd_);
     }
-    if (sizeChanged && !renderer_->resize(targetW, targetH)) return false;
+    if (sizeChanged && !renderer_->resize(targetW, targetH)) {
+        if (renderer_->isDeviceLost() && recoverFromDeviceLost()) {
+            renderer_->resize(targetW, targetH);
+        } else {
+            return false;
+        }
+    }
     widthPx_ = targetW;
     heightPx_ = targetH;
     controller_.setDisplayMetrics(static_cast<int>(heightPx_), dpiScale_, static_cast<int>(fullW));
@@ -602,6 +610,7 @@ void StripOverlay::setDesktopVisibleContext(bool desktopOrEmptyStage) {
 
 void StripOverlay::setFullscreenHidden(bool hidden) {
     if (!hwnd_) return;
+    if (vramSleep_) hidden = true;
     const bool prev = controller_.isFullscreenHidden();
     controller_.setFullscreenHidden(hidden, clockNow());
     if (hidden || prev != hidden) {
@@ -617,8 +626,55 @@ void StripOverlay::setFullscreenHidden(bool hidden) {
     }
 }
 
+void StripOverlay::setVramSleep(bool sleeping) {
+    if (!hwnd_) return;
+    if (sleeping) {
+        vramSleep_ = true;
+        cancelCardPress(true);
+        controller_.setFullscreenHidden(true, clockNow());
+        pillRenderedGroup_ = 0;
+        pillRenderedTitle_.clear();
+        updateHoverTitlePill();
+        if (overlayShown_) {
+            overlayShown_ = false;
+            ShowWindow(hwnd_, SW_HIDE);
+        }
+        animTimerActive_ = false;
+        delayTimerActive_ = false;
+        armedDelayDeadlineMs_ = 0.0;
+        pacer_.setAnimating(false);
+        pacer_.cancelDelay();
+        lastSources_.clear();
+        extraCaptureSources_.clear();
+        visibleStripHwnds_.clear();
+        captureSourcesDirty_ = true;
+        captureDirtyPending_ = false;
+        if (captures_) {
+            captures_->setInteractionBusy(false);
+            captures_->clear();
+        }
+        if (renderer_) {
+            renderer_->suspendGpu();
+        }
+        updateHitTestExStyle();
+        publishInput();
+        SD_LOG_INFO("strip", "StripOverlay entered VRAM sleep (captures & swapchain released)");
+    } else if (vramSleep_) {
+        vramSleep_ = false;
+        if (renderer_) {
+            renderer_->resumeGpu();
+        }
+        captureSourcesDirty_ = true;
+        updateCaptureSources();
+        updateTimersAndVisibility();
+        notifyHoverChangeIfNeeded();
+        if (controller_.isVisible()) redraw(true);
+        SD_LOG_INFO("strip", "StripOverlay exited VRAM sleep");
+    }
+}
+
 bool StripOverlay::toggleHotkeyReveal() {
-    if (!hwnd_) return false;
+    if (!hwnd_ || vramSleep_) return false;
     const bool shown = controller_.toggleHotkeyReveal(clockNow());
     updateCaptureSources();
     updateTimersAndVisibility();
@@ -670,12 +726,29 @@ void StripOverlay::notifyDragEnd(float screenX, float screenY, double nowMs) {
 
 void StripOverlay::notifyStripPullPointer(int screenX, int screenY) {
     if (!hwnd_) return;
+    const double now = clockNow();
     const float relX = static_cast<float>(screenX - monitorRect_.left);
     const float relY = static_cast<float>(screenY - monitorRect_.top);
-    controller_.onPointerMove(relX, relY, clockNow());
+    const auto& lay = controller_.config().layout;
+    const float zonePx = lay.stripZoneWidthDip * dpiScale_;
+    const bool inZoneX = lay.rightSide
+        ? (relX >= static_cast<float>(monitorRect_.right - monitorRect_.left) - zonePx &&
+           relX <= static_cast<float>(monitorRect_.right - monitorRect_.left) + 4.0f)
+        : (relX >= -4.0f && relX <= zonePx);
+    const bool inZoneY = (screenY >= monitorRect_.top - 4 && screenY <= monitorRect_.bottom + 4);
+    const auto prevState = controller_.state();
+    const GroupId prevHover = controller_.hoveredGroupId();
+    if (inZoneX && inZoneY && controller_.state() == core::StripAnimState::Hidden) {
+        controller_.revealNow(now);
+    }
+    controller_.onPointerMove(relX, relY, now);
     updateCaptureSources();
     updateTimersAndVisibility();
     notifyHoverChangeIfNeeded();
+    if (controller_.isVisible() &&
+        (controller_.hoveredGroupId() != prevHover || controller_.state() != prevState)) {
+        renderStripFrame();
+    }
 }
 
 void StripOverlay::releaseCardPressWithoutCallback() {
@@ -913,7 +986,7 @@ bool StripOverlay::injectTestClickGroup(GroupId groupId) {
 }
 
 void StripOverlay::updateCaptureSources() {
-    if (!captures_) return;
+    if (!captures_ || vramSleep_) return;
     captureSourcesDirty_ = false;
     const bool visible = controller_.isVisible();
     std::unordered_set<GroupId> visibleGroupIds;
@@ -1289,6 +1362,9 @@ void StripOverlay::updateTimersAndVisibility() {
     const bool wantAnim = controller_.isAnimating() || externalAnimating_ || badgeAnimating;
     animTimerActive_ = wantAnim;
     pacer_.setAnimating(wantAnim);
+    if (captures_) {
+        captures_->setInteractionBusy(wantAnim);
+    }
 
     updateHitTestExStyle();
     publishInput();
@@ -1342,6 +1418,9 @@ void StripOverlay::checkInputHook() {
 void StripOverlay::syncAfterInput() {
     const bool wasVisible = controller_.isVisible();
     controller_.tick(clockNow());
+    if (captures_) {
+        captures_->setInteractionBusy(controller_.isAnimating() || externalAnimating_ || !badgeFadeAnims_.empty());
+    }
     updateCaptureSources();
     updateTimersAndVisibility();
     notifyHoverChangeIfNeeded();
@@ -1382,6 +1461,58 @@ void StripOverlay::onWheelMessage() {
 
 void StripOverlay::setScrollChangedCallback(std::function<void(int)> cb) {
     scrollChangedCallback_ = std::move(cb);
+}
+
+void StripOverlay::setDeviceRecoveredCallback(std::function<void(ID3D11Device*, CaptureService*)> cb) {
+    deviceRecoveredCallback_ = std::move(cb);
+}
+
+bool StripOverlay::isDeviceLost() const noexcept {
+    return !renderer_ || renderer_->isDeviceLost();
+}
+
+bool StripOverlay::recoverFromDeviceLost() {
+    if (!hwnd_ || !renderer_) return false;
+    const double now = nowMs();
+    if (now - lastDeviceRecoveryMs_ < 500.0) return false;
+    lastDeviceRecoveryMs_ = now;
+
+    SD_LOG_WARN("strip", "D3D11 device lost/reset detected; rebuilding StripRenderer and CaptureService");
+    const std::vector<CaptureSource> savedSources = lastSources_;
+    // Release CaptureService first so all WGC pools/textures bound to the removed device are freed before recreating.
+    captures_.reset();
+    lastSources_.clear();
+
+    if (!renderer_->reinitialize(hwnd_)) {
+        SD_LOG_ERROR("strip", "StripRenderer reinitialize failed after GPU device loss");
+        return false;
+    }
+    try {
+        captures_ = std::make_unique<CaptureService>(renderer_->device(), hwnd_, kMsgCaptureDirty);
+    } catch (...) {
+        SD_LOG_ERROR("strip", "CaptureService recreate failed after GPU device loss");
+        return false;
+    }
+
+    updateCaptureSources();
+    if (lastSources_.empty() && !savedSources.empty()) {
+        lastSources_ = savedSources;
+        captures_->setSources(lastSources_);
+    }
+    captures_->update();
+    for (const auto& src : lastSources_) {
+        if (src.hwnd && src.captureAllowed && IsWindow(src.hwnd) && !IsIconic(src.hwnd)) {
+            captures_->captureSnapshotNow(src.hwnd, src.pid, 20);
+        }
+    }
+
+    ++deviceRecoveryCount_;
+    SD_LOG_INFO("strip", "Recovered StripOverlay GPU pipeline (count=%llu)",
+        static_cast<unsigned long long>(deviceRecoveryCount_));
+    if (deviceRecoveredCallback_) {
+        deviceRecoveredCallback_(renderer_->device(), captures_.get());
+    }
+    return true;
 }
 
 void StripOverlay::setTargetScroll(int target, bool animate) {
@@ -1462,6 +1593,10 @@ void StripOverlay::syncFromModel(const core::StageModel& model) {
     groupTitles_ = std::move(nextTitles);
 
     controller_.setGroups(orderedGroupIds_, clockNow());
+    if (vramSleep_) {
+        captureSourcesDirty_ = true;
+        return;
+    }
     updateCaptureSources();
     const bool frameUpdated = captures_->update();
     resizeOverlayToFit();
@@ -1481,6 +1616,7 @@ void StripOverlay::onDisplayChanged() {
     const int monH = static_cast<int>(std::max<LONG>(1, monitorRect_.bottom - monitorRect_.top));
     controller_.setDisplayMetrics(monH, dpiScale_, monW);
     resizeOverlayToFit();
+    if (vramSleep_) return;
     updateCaptureSources();
     updateTimersAndVisibility();
     notifyHoverChangeIfNeeded();
@@ -1488,14 +1624,14 @@ void StripOverlay::onDisplayChanged() {
 }
 
 void StripOverlay::redraw(bool force) {
-    if (!hwnd_ || !renderer_ || !captures_ || !controller_.isVisible()) return;
+    if (vramSleep_ || !hwnd_ || !renderer_ || !captures_ || !controller_.isVisible()) return;
     const bool frameUpdated = captures_->update();
     if (!force && !frameUpdated) return;
     renderStripFrame();
 }
 
 void StripOverlay::renderStripFrame() {
-    if (!hwnd_ || !renderer_ || !captures_ || !controller_.isVisible()) return;
+    if (vramSleep_ || !hwnd_ || !renderer_ || !captures_ || !controller_.isVisible()) return;
     stripExclusionDirty_ = false;
     const auto visualStates = controller_.buildVisualStates();
     std::unordered_map<GroupId, float> badgeOpacities;
@@ -1520,6 +1656,22 @@ void StripOverlay::renderStripFrame() {
         totalPresentWaitMs_ += t.presentWaitMs;
         maxDrawCpuMs_ = std::max(maxDrawCpuMs_, t.drawCpuMs);
         maxPresentWaitMs_ = std::max(maxPresentWaitMs_, t.presentWaitMs);
+    } else if (renderer_->isDeviceLost() && recoverFromDeviceLost() && captures_) {
+        const std::vector<DrawCard> rebuiltCards =
+            buildAnimatedStripCards(groupMap_, visualStates, *captures_, dpiScale_, controller_.config().layout,
+                excludedGroups_.empty() ? nullptr : &excludedGroups_,
+                badgeOpacities.empty() ? nullptr : &badgeOpacities,
+                hideTopBadgeGroups_.empty() ? nullptr : &hideTopBadgeGroups_,
+                canvasOriginLocalX());
+        if (renderer_->draw(rebuiltCards, dpiScale_, controller_.config().layout, nullptr, 0)) {
+            ++drawCount_;
+            const RenderFrameTiming t = renderer_->lastFrameTiming();
+            ++perfFrames_;
+            totalDrawCpuMs_ += t.drawCpuMs;
+            totalPresentWaitMs_ += t.presentWaitMs;
+            maxDrawCpuMs_ = std::max(maxDrawCpuMs_, t.drawCpuMs);
+            maxPresentWaitMs_ = std::max(maxPresentWaitMs_, t.presentWaitMs);
+        }
     }
 }
 
@@ -1576,6 +1728,7 @@ LRESULT CALLBACK StripOverlay::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case kMsgCaptureDirty: {
+        if (vramSleep_) return 0;
         bool sourcesChanged = false;
         const bool frameUpdated = captures_ ? captures_->update(&updatedCaptureHwnds_, &sourcesChanged) : false;
         if (frameUpdated) {
@@ -1602,17 +1755,30 @@ LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case kMsgPointer:
+        if (vramSleep_) { (void)inputGate_.takePointer(clockNow()); return 0; }
         onPointerMessage();
         return 0;
     case kMsgWheel:
+        if (vramSleep_) { const int n = inputGate_.wheelToApply(); inputGate_.wheelApplied(n); return 0; }
         onWheelMessage();
         return 0;
     case kMsgDesktopClick:
+        if (vramSleep_) { int sx = 0, sy = 0; inputGate_.takeDesktopClick(sx, sy); return 0; }
         onDesktopClickMessage();
         return 0;
     case kMsgAnimTick: {
         pacer_.acknowledgeAnimTick();
+        if (vramSleep_) return 0;
         const double now = clockNow();
+        if (perfdiag::enabled()) {
+            static double lastTick = 0.0;
+            const double t = perfdiag::nowMs();
+            if (lastTick > 0.0 && t - lastTick > 12.0 && t - lastTick < 500.0) {
+                perfdiag::logLine("strip tick gap %.1fms anim=%d ext=%d", t - lastTick,
+                    controller_.isAnimating() ? 1 : 0, externalAnimating_ ? 1 : 0);
+            }
+            lastTick = t;
+        }
         bool badgeChanged = false;
         for (auto it = badgeFadeAnims_.begin(); it != badgeFadeAnims_.end();) {
             badgeChanged = it->second.advance(now) || badgeChanged;
@@ -1622,12 +1788,16 @@ LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ++it;
             }
         }
+        if (controller_.isAnimating() || externalAnimating_) anim_activity::markFrame();
         const auto prevState = controller_.state();
         const int prevScrollBucket = static_cast<int>(std::floor(controller_.scrollPos()));
         const bool animChanged = controller_.tick(now);
         const bool scrollCrossedSlot = (static_cast<int>(std::floor(controller_.scrollPos())) != prevScrollBucket);
         if (animTickCallback_) {
             animTickCallback_(now, pacer_.dwmFlushCount());
+        }
+        if (captures_) {
+            captures_->setInteractionBusy(controller_.isAnimating() || externalAnimating_ || !badgeFadeAnims_.empty());
         }
         if (captureSourcesDirty_ || controller_.state() != prevState || scrollCrossedSlot) {
             updateCaptureSources();
@@ -1682,8 +1852,7 @@ LRESULT StripOverlay::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const float towardStageSign = controller_.config().layout.rightSide ? -1.0f : 1.0f;
                 const float dxTowardStage = dx * towardStageSign;
                 const float dist = std::hypot(dx, dy);
-                if (dxTowardStage >= 9.0f * dpiScale_ ||
-                    (dist >= 12.0f * dpiScale_ && std::fabs(dx) >= std::fabs(dy) * 0.65f)) {
+                if (dxTowardStage >= 9.0f * dpiScale_ || dist >= 10.0f * dpiScale_) {
                     KillTimer(hwnd_, kTimerCardLongPress);
                     cardPress_.dragStarted = true;
                     if (cardPullBeginCallback_) {

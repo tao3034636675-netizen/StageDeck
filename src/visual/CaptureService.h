@@ -36,6 +36,7 @@ public:
     CaptureService& operator=(const CaptureService&) = delete;
 
     void setSources(std::span<const CaptureSource> sources);
+    void setInteractionBusy(bool busy) noexcept;
     bool update();
     bool update(std::vector<HWND>* updatedHwnds, bool* outSourcesChanged = nullptr);
     bool captureSnapshotNow(HWND hwnd, DWORD pid, DWORD timeoutMs = 80);

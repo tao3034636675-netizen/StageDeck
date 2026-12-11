@@ -66,6 +66,7 @@ struct AppOptions {
     std::wstring watchdogLogPath;
     std::wstring instanceTag;
     std::wstring readyEventName;
+    DWORD waitForExitPid = 0;
     std::wstring hotkeySpecStr = L"Ctrl+Alt+Shift+R";
     std::wstring settingsPath;
     std::vector<DWORD> allowedPids;
@@ -132,12 +133,16 @@ public:
     static constexpr UINT kMsgTestTopBarAction = WM_APP + 41;
     static constexpr UINT kMsgTestTopBarQuery  = WM_APP + 44;
     static constexpr UINT kMsgTestStripPull    = WM_APP + 45;
+    static constexpr UINT kMsgVramSleep        = WM_APP + 100; // 0x8064: Game-mode GPU/VRAM sleep (no exit, windows/groups intact)
+    static constexpr UINT kMsgVramWake         = WM_APP + 101; // 0x8065: Game-mode GPU/VRAM wake
+    static constexpr UINT kMsgVramQuery        = WM_APP + 102; // 0x8066: Returns 1 if VRAM sleeping, 0 otherwise
     static constexpr UINT kIdmRescue          = 1001;
     static constexpr UINT kIdmToggleStaging   = 1002;
     static constexpr UINT kIdmExit            = 1003;
     static constexpr UINT kIdmToggleStripMode = 1004;
     static constexpr UINT kIdmCycleTopBarMode = 1005;
     static constexpr UINT kIdmOpenSettings    = 1006;
+    static constexpr UINT kIdmRestartElevated = 1007;
     static constexpr int  kHotkeyToggleStrip  = 0x5344;
 
 private:
@@ -164,6 +169,7 @@ private:
     static constexpr UINT_PTR kTimerDisplay = 1;
     static constexpr UINT_PTR kTimerMenuPoll = 2;
     static constexpr UINT_PTR kTimerRestoreRetry = 3;
+    static constexpr UINT_PTR kTimerStowVerify = 4;
 
     static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -302,16 +308,21 @@ private:
         float grabAnchorU = 0.5f;
         float grabAnchorV = 0.5f;
         core::AnimatedScalar expandAnim{ 0.0f };
+        core::AnimatedScalar mergeHoverAnim{ 0.0f };
         core::AnimatedScalar returnAnim{ 0.0f };
         double returnDurationMs = 190.0;
         RectF returnStartTopRect{};
         float returnStartRadius = 16.0f;
         float returnStartTilt = 0.0f;
         bool insideStripZone = true;
+        GroupId mergeTargetGroupId = 0;
         std::vector<StripPullLayer> layers;
     };
-    bool isCursorInsideStripZone(int screenX) const noexcept;
-    RectF computePulledTopRectAt(float cursorX, float cursorY, float expandProgress) const noexcept;
+    visual::StripOverlay* stripOverlayForStripZone(int screenX, int screenY) const noexcept;
+    bool isCursorInsideStripZone(int screenX, int screenY) const noexcept;
+    GroupId resolveStripCardMergeTarget(int screenX, int screenY, GroupId draggedGroupId) const;
+    void updateStripPullMergeTarget(double nowMs);
+    RectF computePulledTopRectAt(float cursorX, float cursorY, float expandProgress, float mergeHoverProgress = 0.0f) const noexcept;
     std::vector<core::FlightRenderItem> buildStripPullRenderItems() const;
     bool beginStripCardPull(GroupId groupId, std::vector<visual::CardLayerGeometry> startLayers, int screenX, int screenY);
     bool updateStripCardPullMove(int screenX, int screenY);
@@ -330,7 +341,7 @@ private:
     void applyRuntimeSettings(const config::AppSettings& next, bool persistToDisk);
     void openSettingsDialog();
     void syncAutoStartShortcut(bool enabled);
-    visual::TopBarCallbacks buildTopBarCallbacks();
+    visual::TopBarCallbacks buildTopBarCallbacks(bool isPrimary = true);
     void applyTopBarSettingsToOverlay(visual::TopBarOverlay& tb, const RECT& monRect, float dpiScale);
     void syncSecondaryMonitorHosts();
     void stopSecondaryMonitorHosts();
@@ -340,9 +351,12 @@ private:
     void syncStripDesktopContext();
     void syncDesktopDrawerVisibility();
     void syncFullscreenSuppression();
+    void enterVramSleep();
+    void exitVramSleep();
     bool pinWindowToRightDockShortcut(HWND hw);
     bool activateOrLaunchRightShortcut(const core::RightPinnedShortcut& sc);
     void persistRightPinnedShortcuts(std::vector<core::RightPinnedShortcut> shortcuts);
+    void persistDesktopDrawerItemOrder(std::vector<std::wstring> orderedIds);
     std::vector<std::wstring> buildEffectiveExcludedProcesses() const;
     void applyDesktopIconsVisibility(bool forceRestore = false);
     void autoPauseBackgroundMediaIfEnabled();
@@ -363,6 +377,9 @@ private:
     void refreshStowedMarks();
     void scheduleRestoreRetry();
     void onRestoreRetryTimer();
+    void scheduleStowVerifyBurst();
+    void onStowVerifyTimer();
+    void reconcileExposedStowedWindows();
     void onDisplayTimer();
     bool activateManagedAppByPidOrExe(uint32_t pid, const std::wstring& exePath);
 
@@ -422,6 +439,7 @@ private:
     int  lastRestoreFailed_ = 0;
     bool retryActive_ = false;
     ULONGLONG retryStart_ = 0;
+    int stowVerifyRemaining_ = 0;
     ULONGLONG runDeadline_ = 0;
     PendingHandoff pendingHandoff_;
 #ifdef STAGEDECK_TEST_HOOKS
@@ -481,10 +499,17 @@ private:
     bool testMidFlightCrashArmed_ = false;
     bool testAfterRestoreCrashArmed_ = false;
     bool stripDirty_ = false;
+    bool vramSleepMode_ = false;
     bool toggleHotkeyRegistered_ = false;
     bool desktopIconsOriginalSaved_ = false;
     bool desktopIconsOriginallyVisible_ = true;
+    std::unordered_set<DWORD> elevatedHintedPids_;
+    DWORD lastExternalElevatedPid_ = 0;
+    ULONGLONG lastExternalElevatedTick_ = 0;
     config::AppSettings settings_{ config::AppSettings::defaults() };
+
+    void relaunchElevated();
+    void maybeNotifyElevatedWindowBlocked(HWND hw, DWORD fallbackPid = 0);
 };
 
 } // namespace stagedeck::app

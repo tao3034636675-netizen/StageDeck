@@ -15,6 +15,7 @@
 #include "core/TopBarController.h"
 #include "visual/StripRenderer.h"
 #include "window/RescueService.h"
+#include "window/WindowTracker.h"
 
 #include <windows.h>
 
@@ -1110,6 +1111,21 @@ void testOptimizationRegressions() {
         }
         check(tb.openPopup() == TopBarPopupKind::VolumeMenu && tb.popupLayout().bounds.bottom <= 600.0f,
             "TopBarController clamps tall VolumeMenu popup cleanly within 600px screen height");
+    }
+
+    // 16. WindowTracker relative privilege comparison (allows Admin StageDeck to stage Admin game launchers)
+    {
+        using stagedeck::win::WindowTracker;
+        check(!WindowTracker::isPrivilegeBlocked(false, SECURITY_MANDATORY_MEDIUM_RID, false, SECURITY_MANDATORY_MEDIUM_RID),
+            "Standard StageDeck allows standard Medium windows");
+        check(WindowTracker::isPrivilegeBlocked(true, SECURITY_MANDATORY_HIGH_RID, false, SECURITY_MANDATORY_MEDIUM_RID),
+            "Standard StageDeck safely blocks High/Admin windows (UIPI)");
+        check(!WindowTracker::isPrivilegeBlocked(false, SECURITY_MANDATORY_MEDIUM_RID, true, SECURITY_MANDATORY_HIGH_RID),
+            "Elevated StageDeck allows standard Medium windows");
+        check(!WindowTracker::isPrivilegeBlocked(true, SECURITY_MANDATORY_HIGH_RID, true, SECURITY_MANDATORY_HIGH_RID),
+            "Elevated StageDeck allows High/Admin windows (e.g., game launchers & Task Manager)");
+        check(WindowTracker::isPrivilegeBlocked(true, SECURITY_MANDATORY_SYSTEM_RID, true, SECURITY_MANDATORY_HIGH_RID),
+            "Elevated StageDeck still blocks strictly higher SYSTEM windows");
     }
 }
 

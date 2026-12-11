@@ -1,9 +1,12 @@
 #include "visual/DesktopDrawerOverlay.h"
 
 #include "common/Logger.h"
+#include "common/PerfDiag.h"
+#include "common/AnimActivity.h"
 
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 
@@ -23,6 +26,8 @@ constexpr UINT kMsgAnimTick = WM_APP + 71;
 constexpr UINT kMsgDelayTick = WM_APP + 72;
 constexpr UINT kMsgItemsReady = WM_APP + 73;
 constexpr UINT kMsgBackdropFrame = WM_APP + 74;
+constexpr UINT_PTR kTimerTileLongPress = 19;
+constexpr UINT kTileLongPressMs = 200;
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
@@ -179,6 +184,8 @@ void DesktopDrawerOverlay::stop() {
     glintDirty_ = false;
     drawerPressed_ = false;
     pillPressed_ = false;
+    tilePress_ = PendingTilePress{};
+    pendingDeferredDuringDrag_ = false;
     lastSheetShown_ = false;
     lastPillShown_ = false;
     winX_ = winY_ = winW_ = winH_ = 0;
@@ -193,6 +200,37 @@ void DesktopDrawerOverlay::setExcludedDesktopNames(std::vector<std::wstring> exc
         excludedDesktopNames_ = std::move(excludedNames);
     }
     requestItemsRefresh();
+}
+
+void DesktopDrawerOverlay::setCustomItemOrder(std::vector<std::wstring> orderedIds) {
+    if (customItemOrder_ == orderedIds) return;
+    customItemOrder_ = std::move(orderedIds);
+    if (controller_.isTileDragging() || tilePress_.dragStarted) return;
+    if (!customItemOrder_.empty() && !uiBridge_.records().empty()) {
+        std::vector<DesktopBridgeRecord> recs = uiBridge_.records();
+        DesktopItemsBridge::applyCustomOrder(recs, customItemOrder_);
+        uiBridge_.applyExternalSnapshot(std::move(recs));
+        controller_.setItems(uiBridge_.coreItems());
+        uiDirty_ = true;
+        ensureWindowLayoutAndBackdrop(false);
+        const auto snap = controller_.buildSnapshot();
+        renderFrame(snap);
+        renderPillContent(snap);
+    } else if (customItemOrder_.empty() && !testExternalItems_) {
+        requestItemsRefresh();
+    }
+}
+
+void DesktopDrawerOverlay::resetCustomItemOrder() {
+    cancelTilePressAndDrag(false);
+    const bool hadCustom = !customItemOrder_.empty();
+    customItemOrder_.clear();
+    if (hadCustom && callbacks_.onOrderChanged) {
+        callbacks_.onOrderChanged(customItemOrder_);
+    }
+    if (!testExternalItems_) {
+        requestItemsRefresh();
+    }
 }
 
 void DesktopDrawerOverlay::startWatcherThread() {
@@ -277,6 +315,10 @@ void DesktopDrawerOverlay::stopWatcherThread() {
 
 void DesktopDrawerOverlay::applyPendingItems() {
     if (testExternalItems_) return;
+    if (controller_.isTileDragging() || tilePress_.dragStarted) {
+        pendingDeferredDuringDrag_ = true;
+        return;
+    }
     std::vector<DesktopBridgeRecord> recs;
     {
         std::lock_guard<std::mutex> lk(itemsMu_);
@@ -284,9 +326,11 @@ void DesktopDrawerOverlay::applyPendingItems() {
         pendingReady_ = false;
         recs = std::move(pendingRecords_);
     }
+    pendingDeferredDuringDrag_ = false;
     const bool firstReady = !initialScanDone_;
     initialScanDone_ = true;
 
+    DesktopItemsBridge::applyCustomOrder(recs, customItemOrder_);
     uiBridge_.applyExternalSnapshot(std::move(recs));
     controller_.setItems(uiBridge_.coreItems());
     uiDirty_ = true;
@@ -427,6 +471,7 @@ void DesktopDrawerOverlay::ensureWindowLayoutAndBackdrop(bool recaptureBackdrop)
 }
 
 void DesktopDrawerOverlay::setStageEmptyContext(bool emptyDesktopNoPopup) {
+    if (vramSleep_) return;
     const bool target = emptyDesktopNoPopup && controller_.config().autoShowOnEmptyStage;
     if (!initialScanDone_) {
         deferredEmptyContext_ = target;
@@ -451,8 +496,12 @@ void DesktopDrawerOverlay::setStageEmptyContext(bool emptyDesktopNoPopup) {
 }
 
 void DesktopDrawerOverlay::setFullscreenHidden(bool hidden) {
+    if (vramSleep_) hidden = true;
     const bool prev = controller_.isFullscreenHidden();
-    if (!hidden && controller_.stageEmptyActive() && controller_.config().autoShowOnEmptyStage &&
+    if (hidden) {
+        cancelTilePressAndDrag(false);
+    }
+    if (!hidden && !vramSleep_ && controller_.stageEmptyActive() && controller_.config().autoShowOnEmptyStage &&
         (!drawerHwnd_ || !IsWindowVisible(drawerHwnd_))) {
         ensureWindowLayoutAndBackdrop(true);
     }
@@ -464,13 +513,37 @@ void DesktopDrawerOverlay::setFullscreenHidden(bool hidden) {
     if (hidden || prev != hidden) {
         pacer_.setAnimating(controller_.isAnimating());
         const auto snap = controller_.buildSnapshot();
-        renderFrame(snap);
-        renderPillContent(snap);
+        if (!vramSleep_) {
+            renderFrame(snap);
+            renderPillContent(snap);
+        }
         syncWindowVisibility(snap);
     }
 }
 
+void DesktopDrawerOverlay::setVramSleep(bool sleeping) {
+    if (sleeping) {
+        vramSleep_ = true;
+        cancelTilePressAndDrag(false);
+        controller_.setFullscreenHidden(true, currentClockMs());
+        hasSyncedEmptyContext_ = false;
+        syncLiveBackdrop(false);
+        pacer_.setAnimating(false);
+        pacer_.cancelDelay();
+        if (drawerHwnd_) { ShowWindow(drawerHwnd_, SW_HIDE); lastSheetShown_ = false; }
+        if (pillHwnd_) { ShowWindow(pillHwnd_, SW_HIDE); lastPillShown_ = false; }
+        glass_.suspendGpuForSleep();
+        fallbackSheet_.release();
+        fallbackPill_.release();
+    } else if (vramSleep_) {
+        vramSleep_ = false;
+        uiDirty_ = true;
+        ensureWindowLayoutAndBackdrop(false);
+    }
+}
+
 void DesktopDrawerOverlay::dismissManually() {
+    cancelTilePressAndDrag(false);
     controller_.dismissManually(currentClockMs());
     pacer_.setAnimating(controller_.isAnimating());
     const auto snap = controller_.buildSnapshot();
@@ -480,6 +553,7 @@ void DesktopDrawerOverlay::dismissManually() {
 }
 
 void DesktopDrawerOverlay::revealFromBottom() {
+    if (vramSleep_) return;
     const bool wasHidden = !controller_.isExpandedOrAnimating() && (!drawerHwnd_ || !IsWindowVisible(drawerHwnd_));
     if (wasHidden) {
         if (pillHwnd_ && lastPillShown_) {
@@ -505,13 +579,49 @@ void DesktopDrawerOverlay::setTestExternalItems(std::vector<DesktopBridgeRecord>
     testExternalItems_ = true;
     initialScanDone_ = true;
     deferredEmptyContext_ = false;
+    DesktopItemsBridge::applyCustomOrder(records, customItemOrder_);
     uiBridge_.applyExternalSnapshot(std::move(records));
     controller_.setItems(uiBridge_.coreItems());
     uiDirty_ = true;
     ensureWindowLayoutAndBackdrop(true);
 }
 
+bool DesktopDrawerOverlay::injectTestTileDragReorder(int fromIndex, int toIndex) {
+    const auto& recs = uiBridge_.records();
+    const int n = static_cast<int>(recs.size());
+    if (fromIndex < 0 || toIndex < 0 || fromIndex >= n || toIndex >= n) return false;
+    const auto snap = controller_.buildSnapshot();
+    RectF fromRc{};
+    RectF toRc{};
+    bool foundFrom = false;
+    bool foundTo = false;
+    for (const auto& tv : snap.tiles) {
+        if (tv.itemIndex == fromIndex) { fromRc = tv.tileRectLocal; foundFrom = true; }
+        if (tv.itemIndex == toIndex) { toRc = tv.tileRectLocal; foundTo = true; }
+    }
+    if (!foundFrom || !foundTo) return false;
+    const double t0 = currentClockMs();
+    if (!controller_.beginTileDrag(fromIndex, (fromRc.left + fromRc.right) * 0.5f, (fromRc.top + fromRc.bottom) * 0.5f, t0)) {
+        return false;
+    }
+    controller_.updateTileDragLocal((toRc.left + toRc.right) * 0.5f, (toRc.top + toRc.bottom) * 0.5f, t0 + 40.0);
+    finishTileDrag(false);
+    return true;
+}
+
 void DesktopDrawerOverlay::onAnimTick(double nowMs) {
+    if (perfdiag::enabled()) {
+        static double lastTick = 0.0;
+        const double t = perfdiag::nowMs();
+        if (lastTick > 0.0 && t - lastTick > 12.0 && t - lastTick < 500.0 && controller_.isAnimating()) {
+            perfdiag::logLine("drawer tick gap %.1fms", t - lastTick);
+        }
+        lastTick = t;
+    }
+    if ((tilePress_.active || controller_.isTileDragging()) && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+        cancelTilePressAndDrag(true);
+        return;
+    }
     const auto prevSnap = controller_.buildSnapshot();
     const bool prevAnim = controller_.isAnimating();
     const bool hadGlintDirty = glintDirty_;
@@ -523,17 +633,31 @@ void DesktopDrawerOverlay::onAnimTick(double nowMs) {
     const auto snap = controller_.buildSnapshot();
     if (std::fabs(snap.scrollOffsetPx - prevSnap.scrollOffsetPx) > 0.1f ||
         snap.hoveredTileIndex != prevSnap.hoveredTileIndex ||
-        snap.hoveredButton != prevSnap.hoveredButton) {
+        snap.hoveredButton != prevSnap.hoveredButton ||
+        snap.dragActive != prevSnap.dragActive ||
+        snap.dragTargetIndex != prevSnap.dragTargetIndex ||
+        snap.settlingTileIndex != prevSnap.settlingTileIndex ||
+        std::fabs(snap.dragLiftProgress - prevSnap.dragLiftProgress) > 0.002f ||
+        snap.tiles.size() != prevSnap.tiles.size()) {
         uiDirty_ = true;
-    } else if (snap.tiles.size() == prevSnap.tiles.size()) {
+    } else {
         for (size_t i = 0; i < snap.tiles.size(); ++i) {
-            if (std::fabs(snap.tiles[i].hoverAlpha - prevSnap.tiles[i].hoverAlpha) > 0.004f) {
+            const auto& a = snap.tiles[i];
+            const auto& b = prevSnap.tiles[i];
+            if (a.itemIndex != b.itemIndex ||
+                std::fabs(a.hoverAlpha - b.hoverAlpha) > 0.004f ||
+                std::fabs(a.hoverScale - b.hoverScale) > 0.002f ||
+                std::fabs(a.liftProgress - b.liftProgress) > 0.002f ||
+                std::fabs(a.pressProgress - b.pressProgress) > 0.004f ||
+                std::fabs(a.tileRectLocal.left - b.tileRectLocal.left) > 0.15f ||
+                std::fabs(a.tileRectLocal.top - b.tileRectLocal.top) > 0.15f) {
                 uiDirty_ = true;
                 break;
             }
         }
     }
 
+    if (controller_.isAnimating()) anim_activity::markFrame();
     renderFrame(snap);
     if (snap.pillVisible || prevSnap.pillVisible) renderPillContent(snap);
     syncWindowVisibility(snap);
@@ -642,15 +766,17 @@ void DesktopDrawerOverlay::drawDrawerUiContents(
             texts.title.Get(), glass_ui::toD2Rect(titleRc), textPri.Get());
     }
 
-    const std::wstring countTxt = std::to_wstring(uiBridge_.records().size()) + L" 项";
+    const std::wstring countTxt = snap.dragActive
+        ? L"松手换位"
+        : (std::to_wstring(uiBridge_.records().size()) + L" 项");
     const RectF badgeRc = offR(snap.buttons.badgeRect);
     if (auto bPath = glass_ui::buildSquirclePath(glass_.d2dFactory(), badgeRc, 11.0f * d, 1.55f, 3.8f)) {
-        if (chipBg) rt->FillGeometry(bPath.Get(), chipBg.Get());
-        if (chipRim) rt->DrawGeometry(bPath.Get(), chipRim.Get(), 0.75f * d);
+        if (ID2D1Brush* fillBr = snap.dragActive ? hoverFill.Get() : chipBg.Get()) rt->FillGeometry(bPath.Get(), fillBr);
+        if (ID2D1Brush* rimBr = snap.dragActive ? hoverRim.Get() : chipRim.Get()) rt->DrawGeometry(bPath.Get(), rimBr, 0.80f * d);
     }
     if (texts.badge) {
         rt->DrawText(countTxt.c_str(), static_cast<UINT32>(countTxt.size()),
-            texts.badge.Get(), glass_ui::toD2Rect(badgeRc), textSec.Get());
+            texts.badge.Get(), glass_ui::toD2Rect(badgeRc), snap.dragActive ? textPri.Get() : textSec.Get());
     }
 
     auto drawCircleBtn = [&](const RectF& rawBr, core::DrawerButtonHit id) {
@@ -679,6 +805,85 @@ void DesktopDrawerOverlay::drawDrawerUiContents(
     rt->PushAxisAlignedClip(glass_ui::toD2Rect(vp), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     const auto& recs = uiBridge_.records();
+    auto drawSingleTile = [&](const core::DrawerTileVisual& tv) {
+        if (tv.itemIndex < 0 || static_cast<size_t>(tv.itemIndex) >= recs.size()) return;
+        const auto& rec = recs[static_cast<size_t>(tv.itemIndex)];
+        const RectF tr = offR(tv.tileRectLocal);
+        const float lift = std::clamp(tv.liftProgress, 0.0f, 1.0f);
+
+        if (lift > 0.01f) {
+            // Soft floating drop shadow directly beneath the lifted icon tile.
+            const RectF shRc{
+                tr.left - 2.0f * d * lift,
+                tr.top + 5.5f * d * lift,
+                tr.right + 2.0f * d * lift,
+                tr.bottom + 8.5f * d * lift,
+            };
+            if (auto shSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), shRc, 19.0f * d, 1.60f, 3.8f)) {
+                ComPtr<ID2D1SolidColorBrush> shBrush;
+                rt->CreateSolidColorBrush(
+                    darkWallpaper_ ? glass_ui::rgbaF(0, 0, 0, 0.30f * lift * op)
+                                   : glass_ui::rgbaF(16, 24, 40, 0.18f * lift * op),
+                    &shBrush);
+                if (shBrush) rt->FillGeometry(shSq.Get(), shBrush.Get());
+            }
+        }
+
+        const float pillAlpha = std::max(tv.hoverAlpha, lift);
+        if (pillAlpha > 0.01f) {
+            if (auto tileSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), tr, 18.0f * d, 1.60f, 3.8f)) {
+                ComPtr<ID2D1SolidColorBrush> hFill, hRim;
+                const float fillMul = (lift > 0.01f) ? (darkWallpaper_ ? 0.30f : 0.76f) : (darkWallpaper_ ? 0.22f : 0.54f);
+                const float rimMul = (lift > 0.01f) ? (darkWallpaper_ ? 0.64f : 0.68f) : (darkWallpaper_ ? 0.48f : 0.44f);
+                rt->CreateSolidColorBrush(
+                    darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, fillMul * pillAlpha * op)
+                                   : glass_ui::rgbaF(255, 255, 255, fillMul * pillAlpha * op),
+                    &hFill);
+                rt->CreateSolidColorBrush(
+                    darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, rimMul * pillAlpha * op)
+                                   : glass_ui::rgbaF(10, 132, 255, rimMul * pillAlpha * op),
+                    &hRim);
+                if (hFill) rt->FillGeometry(tileSq.Get(), hFill.Get());
+                if (hRim) rt->DrawGeometry(tileSq.Get(), hRim.Get(), (lift > 0.01f ? 1.25f : 1.0f) * d);
+            }
+        }
+
+        const float baseIconSz = 52.0f * d;
+        const float effIconSz = baseIconSz * tv.hoverScale;
+        const float cx = (tr.left + tr.right) * 0.5f;
+        const float cy = tr.top + 8.0f * d + baseIconSz * 0.5f;
+        const D2D1_RECT_F iconDst = D2D1::RectF(
+            cx - effIconSz * 0.5f, cy - effIconSz * 0.5f,
+            cx + effIconSz * 0.5f, cy + effIconSz * 0.5f);
+
+        if (ID2D1Bitmap* bmp = glass_.resolveBitmap(rt, bmpCache, rec)) {
+            if (dc) {
+                dc->DrawBitmap(bmp, iconDst, op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            } else {
+                rt->DrawBitmap(bmp, iconDst, op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        } else if (chipBg) {
+            const RectF ph{ iconDst.left + 4.0f * d, iconDst.top + 4.0f * d,
+                iconDst.right - 4.0f * d, iconDst.bottom - 4.0f * d };
+            if (auto pSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), ph, 13.0f * d, 1.60f, 3.8f)) {
+                rt->FillGeometry(pSq.Get(), chipBg.Get());
+            }
+        }
+
+        if (texts.itemLabel && !rec.item.displayName.empty()) {
+            const float txtTop = tr.top + 8.0f * d + baseIconSz + 4.0f * d;
+            const D2D1_RECT_F txtRc = D2D1::RectF(tr.left + 4.0f * d, txtTop, tr.right - 4.0f * d, tr.bottom - 2.0f * d);
+            if (darkWallpaper_ && iconShadow) {
+                const D2D1_RECT_F sRc = D2D1::RectF(txtRc.left, txtRc.top + 1.0f * d, txtRc.right, txtRc.bottom + 1.0f * d);
+                rt->DrawText(rec.item.displayName.c_str(), static_cast<UINT32>(rec.item.displayName.size()),
+                    texts.itemLabel.Get(), sRc, iconShadow.Get());
+            }
+            rt->DrawText(rec.item.displayName.c_str(), static_cast<UINT32>(rec.item.displayName.size()),
+                texts.itemLabel.Get(), txtRc, textPri.Get());
+        }
+    };
+
+    const core::DrawerTileVisual* floatingTile = nullptr;
     if (recs.empty()) {
         if (texts.emptyHint) {
             const std::wstring msg = L"桌面干净整洁，暂无文件";
@@ -686,63 +891,50 @@ void DesktopDrawerOverlay::drawDrawerUiContents(
                 glass_ui::toD2Rect(vp), textSec.Get());
         }
     } else {
+        if (snap.dragActive && snap.dragPlaceholderRectLocal.width() > 4.0f && snap.dragPlaceholderRectLocal.height() > 4.0f) {
+            const float inset = 4.0f * d;
+            const RectF pr = offR(RectF{
+                snap.dragPlaceholderRectLocal.left + inset,
+                snap.dragPlaceholderRectLocal.top + inset,
+                snap.dragPlaceholderRectLocal.right - inset,
+                snap.dragPlaceholderRectLocal.bottom - inset,
+            });
+            if (auto phSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), pr, 16.0f * d, 1.60f, 3.8f)) {
+                ComPtr<ID2D1SolidColorBrush> phFill, phRim;
+                rt->CreateSolidColorBrush(
+                    darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.10f * op)
+                                   : glass_ui::rgbaF(24, 30, 42, 0.06f * op),
+                    &phFill);
+                rt->CreateSolidColorBrush(
+                    darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.34f * op)
+                                   : glass_ui::rgbaF(10, 132, 255, 0.38f * op),
+                    &phRim);
+                if (phFill) rt->FillGeometry(phSq.Get(), phFill.Get());
+                if (phRim) rt->DrawGeometry(phSq.Get(), phRim.Get(), 1.15f * d);
+            }
+        }
+
         for (const auto& tv : snap.tiles) {
-            if (tv.itemIndex < 0 || static_cast<size_t>(tv.itemIndex) >= recs.size()) continue;
-            const auto& rec = recs[static_cast<size_t>(tv.itemIndex)];
-            const RectF tr = offR(tv.tileRectLocal);
-
-            if (tv.hoverAlpha > 0.01f) {
-                if (auto tileSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), tr, 18.0f * d, 1.60f, 3.8f)) {
-                    ComPtr<ID2D1SolidColorBrush> hFill, hRim;
-                    rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.22f * tv.hoverAlpha * op)
-                                       : glass_ui::rgbaF(255, 255, 255, 0.54f * tv.hoverAlpha * op),
-                        &hFill);
-                    rt->CreateSolidColorBrush(
-                        darkWallpaper_ ? glass_ui::rgbaF(255, 255, 255, 0.48f * tv.hoverAlpha * op)
-                                       : glass_ui::rgbaF(10, 132, 255, 0.44f * tv.hoverAlpha * op),
-                        &hRim);
-                    if (hFill) rt->FillGeometry(tileSq.Get(), hFill.Get());
-                    if (hRim) rt->DrawGeometry(tileSq.Get(), hRim.Get(), 1.0f * d);
-                }
+            if (tv.isDragged || tv.isSettling) {
+                floatingTile = &tv;
+                continue;
             }
-
-            const float baseIconSz = 52.0f * d;
-            const float effIconSz = baseIconSz * tv.hoverScale;
-            const float cx = (tr.left + tr.right) * 0.5f;
-            const float cy = tr.top + 8.0f * d + baseIconSz * 0.5f;
-            const D2D1_RECT_F iconDst = D2D1::RectF(
-                cx - effIconSz * 0.5f, cy - effIconSz * 0.5f,
-                cx + effIconSz * 0.5f, cy + effIconSz * 0.5f);
-
-            if (ID2D1Bitmap* bmp = glass_.resolveBitmap(rt, bmpCache, rec)) {
-                if (dc) {
-                    dc->DrawBitmap(bmp, iconDst, op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-                } else {
-                    rt->DrawBitmap(bmp, iconDst, op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                }
-            } else if (chipBg) {
-                const RectF ph{ iconDst.left + 4.0f * d, iconDst.top + 4.0f * d,
-                    iconDst.right - 4.0f * d, iconDst.bottom - 4.0f * d };
-                if (auto pSq = glass_ui::buildSquirclePath(glass_.d2dFactory(), ph, 13.0f * d, 1.60f, 3.8f)) {
-                    rt->FillGeometry(pSq.Get(), chipBg.Get());
-                }
-            }
-
-            if (texts.itemLabel && !rec.item.displayName.empty()) {
-                const float txtTop = tr.top + 8.0f * d + baseIconSz + 4.0f * d;
-                const D2D1_RECT_F txtRc = D2D1::RectF(tr.left + 4.0f * d, txtTop, tr.right - 4.0f * d, tr.bottom - 2.0f * d);
-                if (darkWallpaper_ && iconShadow) {
-                    const D2D1_RECT_F sRc = D2D1::RectF(txtRc.left, txtRc.top + 1.0f * d, txtRc.right, txtRc.bottom + 1.0f * d);
-                    rt->DrawText(rec.item.displayName.c_str(), static_cast<UINT32>(rec.item.displayName.size()),
-                        texts.itemLabel.Get(), sRc, iconShadow.Get());
-                }
-                rt->DrawText(rec.item.displayName.c_str(), static_cast<UINT32>(rec.item.displayName.size()),
-                    texts.itemLabel.Get(), txtRc, textPri.Get());
-            }
+            drawSingleTile(tv);
         }
     }
     rt->PopAxisAlignedClip();
+
+    if (floatingTile) {
+        const RectF floatClip{
+            offsetX + 4.0f * d,
+            offsetY + std::max(4.0f * d, snap.gridViewportLocal.top - 12.0f * d),
+            offsetX + snap.cardRectScreen.width() - 4.0f * d,
+            offsetY + snap.cardRectScreen.height() - 4.0f * d,
+        };
+        rt->PushAxisAlignedClip(glass_ui::toD2Rect(floatClip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        drawSingleTile(*floatingTile);
+        rt->PopAxisAlignedClip();
+    }
 
     if (snap.maxScrollPx > 1.0f && scrollB) {
         const float trackH = vp.height() - 8.0f * d;
@@ -779,7 +971,13 @@ void DesktopDrawerOverlay::renderFrame(const core::DrawerVisualSnapshot& snap, P
     const auto& cfg = controller_.config();
 
     if (glass_.isGpuActive()) {
-        if (uiDirty_) renderUiTexture();
+        LARGE_INTEGER pf{}, p0{}, p1{}, p2{};
+        if (perfProbe_) { QueryPerformanceFrequency(&pf); QueryPerformanceCounter(&p0); }
+        if (uiDirty_) {
+            renderUiTexture();
+            if (perfProbe_) ++perfProbe_->uiRedraws;
+        }
+        if (perfProbe_) QueryPerformanceCounter(&p1);
 
         LiquidGlassFrameParams params{};
         params.anchorX = cardCenterXInWin_;
@@ -804,6 +1002,12 @@ void DesktopDrawerOverlay::renderFrame(const core::DrawerVisualSnapshot& snap, P
         params.cursorGlintAlpha = snap.cursorGlintAlpha;
         params.dpiScale = dpiScale_;
         glass_.render(params, outTestPixels);
+        if (perfProbe_) {
+            QueryPerformanceCounter(&p2);
+            const double f = static_cast<double>(pf.QuadPart) / 1000.0;
+            perfProbe_->uiMsTotal += static_cast<double>(p1.QuadPart - p0.QuadPart) / f;
+            perfProbe_->glassMsTotal += static_cast<double>(p2.QuadPart - p1.QuadPart) / f;
+        }
         return;
     }
 
@@ -856,6 +1060,42 @@ bool DesktopDrawerOverlay::renderSheetToPixelsForTest(PreviewPixels& outPixels) 
     const auto snap = controller_.buildSnapshot();
     renderFrame(snap, &outPixels);
     return !outPixels.bgra.empty();
+}
+
+bool DesktopDrawerOverlay::benchmarkScrollForTest(int frames, PerfStats& out) {
+    out = PerfStats{};
+    if (!glass_.isGpuActive() || frames <= 0) return false;
+    double t = currentClockMs();
+    controller_.revealFromBottom(t);
+    for (int i = 0; i < 90; ++i) { t += 1000.0 / 60.0; controller_.tick(t); }
+    ensureWindowLayoutAndBackdrop(true);
+    uiDirty_ = true;
+    renderFrame(controller_.buildSnapshot());
+
+    LARGE_INTEGER pf{};
+    QueryPerformanceFrequency(&pf);
+    const double f = static_cast<double>(pf.QuadPart) / 1000.0;
+    perfProbe_ = &out;
+    float dir = -3.0f;
+    for (int i = 0; i < frames; ++i) {
+        t += 1000.0 / 60.0;
+        if (i % 24 == 0) {
+            controller_.onWheel(dir, t);
+            dir = -dir;
+        }
+        LARGE_INTEGER a{}, b{};
+        QueryPerformanceCounter(&a);
+        onAnimTick(t);
+        QueryPerformanceCounter(&b);
+        const double ms = static_cast<double>(b.QuadPart - a.QuadPart) / f;
+        out.tickMsTotal += ms;
+        out.tickMsMax = std::max(out.tickMsMax, ms);
+        if (ms > 16.0) ++out.ticksOver16ms;
+        ++out.frames;
+    }
+    perfProbe_ = nullptr;
+    pacer_.setAnimating(false);
+    return out.frames > 0;
 }
 
 void DesktopDrawerOverlay::renderPillContent(const core::DrawerVisualSnapshot& snap) {
@@ -923,11 +1163,22 @@ void DesktopDrawerOverlay::showItemContextMenu(int itemIndex, int screenX, int s
     constexpr UINT kCmdReveal = 4102;
     constexpr UINT kCmdRefresh = 4103;
     constexpr UINT kCmdHide = 4104;
+    constexpr UINT kCmdResetOrder = 4105;
+    constexpr UINT kCmdEmptyRecycleBin = 4106;
     AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开");
     if (!item.isRecycleBin) {
         AppendMenuW(menu, MF_STRING, kCmdReveal, L"在资源管理器中显示");
+    } else {
+        // Same as Explorer: greyed out while the bin is empty (all drives).
+        SHQUERYRBINFO rb{};
+        rb.cbSize = sizeof(rb);
+        const bool hasItems = FAILED(SHQueryRecycleBinW(nullptr, &rb)) || rb.i64NumItems > 0;
+        AppendMenuW(menu, MF_STRING | (hasItems ? 0u : MF_GRAYED), kCmdEmptyRecycleBin, L"清空回收站");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (!customItemOrder_.empty()) {
+        AppendMenuW(menu, MF_STRING, kCmdResetOrder, L"恢复默认排序");
+    }
     AppendMenuW(menu, MF_STRING, kCmdRefresh, L"刷新桌面文件");
     AppendMenuW(menu, MF_STRING, kCmdHide, L"收起桌面文件栏");
 
@@ -945,11 +1196,58 @@ void DesktopDrawerOverlay::showItemContextMenu(int itemIndex, int screenX, int s
     } else if (cmd == kCmdReveal) {
         DesktopItemsBridge::revealInExplorer(item);
         if (callbacks_.onItemOpened) callbacks_.onItemOpened(item);
+    } else if (cmd == kCmdEmptyRecycleBin) {
+        // Windows shows its own "permanently delete?" confirmation; nothing is removed unless the user confirms there.
+        const HRESULT hr = SHEmptyRecycleBinW(drawerHwnd_, nullptr, 0);
+        SD_LOG_INFO("drawer", "Empty recycle bin hr=0x%08lX", static_cast<unsigned long>(hr));
+        requestItemsRefresh(); // Full/empty bin icon.
+    } else if (cmd == kCmdResetOrder) {
+        resetCustomItemOrder();
     } else if (cmd == kCmdRefresh) {
         requestItemsRefresh();
     } else if (cmd == kCmdHide) {
         dismissManually();
         if (callbacks_.onCollapsedByUser) callbacks_.onCollapsedByUser();
+    }
+}
+
+void DesktopDrawerOverlay::cancelTilePressAndDrag(bool restorePending) {
+    if (drawerHwnd_) KillTimer(drawerHwnd_, kTimerTileLongPress);
+    const bool wasDragging = tilePress_.dragStarted || controller_.isTileDragging();
+    tilePress_ = PendingTilePress{};
+    drawerPressed_ = false;
+    controller_.setPressedTile(-1, currentClockMs());
+    if (drawerHwnd_ && GetCapture() == drawerHwnd_) {
+        ReleaseCapture();
+    }
+    if (wasDragging) {
+        finishTileDrag(true);
+    } else if (restorePending && pendingDeferredDuringDrag_) {
+        applyPendingItems();
+    }
+}
+
+void DesktopDrawerOverlay::finishTileDrag(bool cancelled) {
+    const auto res = controller_.endTileDrag(currentClockMs(), cancelled);
+    if (res.committed) {
+        uiBridge_.moveRecord(res.fromIndex, res.toIndex);
+        customItemOrder_.clear();
+        customItemOrder_.reserve(uiBridge_.records().size());
+        for (const auto& r : uiBridge_.records()) {
+            if (!r.item.id.empty()) customItemOrder_.push_back(r.item.id);
+        }
+        if (callbacks_.onOrderChanged) {
+            callbacks_.onOrderChanged(customItemOrder_);
+        }
+    }
+    uiDirty_ = true;
+    pacer_.setAnimating(controller_.isAnimating());
+    const auto snap = controller_.buildSnapshot();
+    renderFrame(snap);
+    renderPillContent(snap);
+    syncWindowVisibility(snap);
+    if (pendingDeferredDuringDrag_) {
+        applyPendingItems();
     }
 }
 
@@ -1023,8 +1321,35 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         const auto [lx, ly] = screenToCardLocal(pt.x, pt.y);
+        const double nowMs = currentClockMs();
+        if (tilePress_.active) {
+            if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                cancelTilePressAndDrag(true);
+                return 0;
+            }
+            if (!tilePress_.dragStarted) {
+                const float dist = std::hypot(lx - tilePress_.downLocalX, ly - tilePress_.downLocalY);
+                if (dist >= 12.0f * dpiScale_) {
+                    KillTimer(hwnd, kTimerTileLongPress);
+                    tilePress_.dragStarted = controller_.beginTileDrag(tilePress_.itemIndex, lx, ly, nowMs);
+                    if (tilePress_.dragStarted) {
+                        uiDirty_ = true;
+                        pacer_.setAnimating(true);
+                        renderFrame(controller_.buildSnapshot());
+                    }
+                }
+            } else {
+                controller_.updateTileDragLocal(lx, ly, nowMs);
+                uiDirty_ = true;
+                pacer_.setAnimating(controller_.isAnimating() || glass_.isGpuActive());
+                renderFrame(controller_.buildSnapshot());
+            }
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            return 0;
+        }
         const auto prevSnap = controller_.buildSnapshot();
-        controller_.onCursorMoveLocal(lx, ly, currentClockMs());
+        controller_.onCursorMoveLocal(lx, ly, nowMs);
         const auto snap = controller_.buildSnapshot();
         if (snap.hoveredButton != prevSnap.hoveredButton || snap.hoveredTileIndex != prevSnap.hoveredTileIndex) {
             uiDirty_ = true;
@@ -1042,21 +1367,104 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (tilePress_.active) return 0;
         glintDirty_ = false;
         controller_.clearHover(currentClockMs());
         pacer_.setAnimating(controller_.isAnimating());
         uiDirty_ = true;
         renderFrame(controller_.buildSnapshot());
         return 0;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         if (menuOpen_) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ClientToScreen(hwnd, &pt);
+        const auto [lx, ly] = screenToCardLocal(pt.x, pt.y);
+        const double nowMs = currentClockMs();
+        const int hitTile = controller_.hitTestTileAtLocal(lx, ly);
+        if (hitTile >= 0) {
+            KillTimer(hwnd, kTimerTileLongPress);
+            tilePress_.active = true;
+            tilePress_.dragStarted = false;
+            tilePress_.itemIndex = hitTile;
+            tilePress_.downLocalX = lx;
+            tilePress_.downLocalY = ly;
+            drawerPressed_ = false;
+            controller_.setPressedTile(hitTile, nowMs);
+            uiDirty_ = true;
+            pacer_.setAnimating(controller_.isAnimating());
+            renderFrame(controller_.buildSnapshot());
+            SetCapture(hwnd);
+            SetTimer(hwnd, kTimerTileLongPress, kTileLongPressMs, nullptr);
+            return 0;
+        }
         drawerPressed_ = true;
         SetCapture(hwnd);
         return 0;
+    }
+    case WM_TIMER:
+        if (wp == kTimerTileLongPress) {
+            KillTimer(hwnd, kTimerTileLongPress);
+            const int primaryBtnVk = (GetSystemMetrics(SM_SWAPBUTTON) != 0) ? VK_RBUTTON : VK_LBUTTON;
+            if (tilePress_.active && !tilePress_.dragStarted && (GetAsyncKeyState(primaryBtnVk) & 0x8000) != 0) {
+                POINT pt{};
+                float lx = tilePress_.downLocalX;
+                float ly = tilePress_.downLocalY;
+                if (GetCursorPos(&pt)) {
+                    const auto loc = screenToCardLocal(pt.x, pt.y);
+                    lx = loc.first;
+                    ly = loc.second;
+                }
+                tilePress_.dragStarted = controller_.beginTileDrag(tilePress_.itemIndex, lx, ly, currentClockMs());
+                if (tilePress_.dragStarted) {
+                    uiDirty_ = true;
+                    pacer_.setAnimating(true);
+                    renderFrame(controller_.buildSnapshot());
+                }
+            }
+            return 0;
+        }
+        break;
     case WM_CAPTURECHANGED:
+        if (tilePress_.active || controller_.isTileDragging()) {
+            cancelTilePressAndDrag(true);
+            return 0;
+        }
         drawerPressed_ = false;
         return 0;
     case WM_LBUTTONUP: {
+        if (tilePress_.active) {
+            KillTimer(hwnd, kTimerTileLongPress);
+            const bool wasDrag = tilePress_.dragStarted;
+            tilePress_ = PendingTilePress{};
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (menuOpen_) {
+                if (wasDrag) finishTileDrag(true);
+                else controller_.setPressedTile(-1, currentClockMs());
+                return 0;
+            }
+            if (wasDrag) {
+                finishTileDrag(false);
+                return 0;
+            }
+            controller_.setPressedTile(-1, currentClockMs());
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ClientToScreen(hwnd, &pt);
+            const auto [lx, ly] = screenToCardLocal(pt.x, pt.y);
+            const auto res = controller_.onMouseClickLocal(lx, ly, currentClockMs());
+            pacer_.setAnimating(controller_.isAnimating());
+            uiDirty_ = true;
+            const auto snap = controller_.buildSnapshot();
+            renderFrame(snap);
+            renderPillContent(snap);
+            syncWindowVisibility(snap);
+            if (res.action == core::DrawerActionId::OpenItem &&
+                res.itemIndex >= 0 && static_cast<size_t>(res.itemIndex) < uiBridge_.records().size()) {
+                const auto item = uiBridge_.records()[static_cast<size_t>(res.itemIndex)].item;
+                DesktopItemsBridge::openItem(item);
+                if (callbacks_.onItemOpened) callbacks_.onItemOpened(item);
+            }
+            return 0;
+        }
         const bool wasPressed = drawerPressed_;
         drawerPressed_ = false;
         if (GetCapture() == hwnd) ReleaseCapture();
@@ -1086,8 +1494,14 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
         }
         return 0;
     }
+    case WM_RBUTTONDOWN:
+        if (tilePress_.active || controller_.isTileDragging()) {
+            cancelTilePressAndDrag(true);
+            return 0;
+        }
+        break;
     case WM_RBUTTONUP: {
-        if (menuOpen_) return 0;
+        if (menuOpen_ || tilePress_.active || controller_.isTileDragging()) return 0;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         const auto [lx, ly] = screenToCardLocal(pt.x, pt.y);
@@ -1100,7 +1514,15 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
     }
     case WM_MOUSEWHEEL: {
         const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
-        if (controller_.onWheel(notches, currentClockMs())) {
+        const double nowMs = currentClockMs();
+        if (controller_.onWheel(notches, nowMs)) {
+            if (controller_.isTileDragging()) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    const auto [lx, ly] = screenToCardLocal(pt.x, pt.y);
+                    controller_.updateTileDragLocal(lx, ly, nowMs);
+                }
+            }
             pacer_.setAnimating(controller_.isAnimating());
             uiDirty_ = true;
             renderFrame(controller_.buildSnapshot());
@@ -1109,6 +1531,10 @@ LRESULT DesktopDrawerOverlay::handleDrawerMessage(HWND hwnd, UINT msg, WPARAM wp
     }
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
+            if (tilePress_.active || controller_.isTileDragging()) {
+                cancelTilePressAndDrag(true);
+                return 0;
+            }
             dismissManually();
             if (callbacks_.onCollapsedByUser) callbacks_.onCollapsedByUser();
             return 0;

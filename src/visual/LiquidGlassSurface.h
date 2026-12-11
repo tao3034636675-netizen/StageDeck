@@ -100,6 +100,9 @@ public:
 
     bool init(HWND targetHwnd);
     void shutdown();
+    void suspendGpuForSleep();
+    static void releaseSharedGpuForSleep() noexcept;
+    bool recoverIfDeviceLost();
 
     bool initialized() const noexcept { return initialized_; }
     bool hasGpuPipeline() const noexcept { return gpuReady_; }
@@ -156,7 +159,7 @@ public:
 
 private:
     struct SharedGpuResources;
-    static std::shared_ptr<SharedGpuResources> acquireSharedGpuResources();
+    static std::shared_ptr<SharedGpuResources> acquireSharedGpuResources(bool createIfMissing = true);
     bool ensureBgTextureSize(int w, int h);
     void trimGpuResources() const noexcept;
     std::shared_ptr<SharedGpuResources> shared_;
@@ -229,6 +232,7 @@ private:
 
     int canvasW_ = 0;
     int canvasH_ = 0;
+    ULONGLONG lastRecoveryTick_ = 0;
     GlassTextFormats texts_{};
     std::unordered_map<std::wstring, GlassCachedBitmap> gpuBmpCache_;
 };

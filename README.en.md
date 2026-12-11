@@ -30,6 +30,8 @@ It combines a 3D perspective Stage Manager strip, an optical Liquid Glass menu b
 - **Zero-Readback GPU Window Capture**: Uses Windows 11 WGC shared GPU textures directly inside Direct3D 11 without CPU staging readbacks, supporting stacked multi-window group cards and per-window app badges.
 - **Drag-to-Shrink, Merge & Split**: Dragging a window into the strip zone smoothly shrinks it around the cursor anchor to card scale; drop on a card to merge into a group, drop in a gap to create a new card, or pull a card out to bring it onto the active stage.
 - **Top Menu Bar & Liquid Glass Control Center**: Automatic light/dark contrast from desktop wallpaper luminance, live focus app title, media controls, IME status, 64-bit network speed, CPU/RAM/SSD indicators, Wi-Fi, Bluetooth, DDC/CI brightness, audio device switching, Chinese lunar calendar, system tray integration (`TrayBridge`), and automatic full-screen media hiding.
+- **Native Direct2D Spring Micro-Interactions**: Fluid sliding Liquid Glass hover pill and tactile press ripples across the menu bar; Play/Pause geometric vertex morphing with subtle twist, staggered Prev/Next double-chevron skip kicks with stop-bar impact bounce; per-icon choreography for Wi-Fi radar waves, rotating Display Sun, Volume sound waves & mute wiggle, Search tilt, opposing Control Center dual-slider knobs, Stage Manager fill morph, IME flip-pop; plus live 3-bar Control Center equalizer, sliding dropdown focus pills, 2D Calendar hover squircle, and spring sliders (zero idle wakeups & full Windows reduced-motion support).
+- **Clear Optical Liquid Glass**: High-transmission refraction with compact-support Squircle shadows (zero rectangular halo clipping) and live WGC backdrop pass-through.
 - **Desktop Drawer & Transparent Right Quick Dock**: Apple continuous Squircle (`sdAppleSquircle`) + viscous spring bottom file drawer, plus a transparent right-edge floating dock for quick folder sharing ("AirDrop"-style one-click clipboard copy), pinned app shortcuts via drag-and-drop, and side-docked WeChat zoom.
 
 ---
@@ -53,11 +55,11 @@ Measured via `StageDeckPhase8Verify --self-check-isolated` and `StageDeckPhase8U
 | Metric | Measured Result |
 |---|---|
 | 2,000 × 160 Hz controller ticks | **`0.095 ms`** (`~0.00005 ms / frame`) |
-| Max click dispatch latency | **`8.12 ms`** (budget `<= 33 ms`) |
+| Max click dispatch latency | **`6.92 ms`** (budget `<= 33 ms`) |
 | Flight animation frame pacing (160 Hz) | **`6.25 – 6.40 ms`** |
-| Peak per-frame draw CPU | **`0.03 ms`** |
-| Idle CPU usage & background draws | **`0.00%`** / `0` draws |
-| Working set / Private commit memory | **`97.4 MB`** / **`109.4 MB`** |
+| Peak per-frame draw CPU | **`0.02 ms`** |
+| Idle CPU usage & background draws | **`0.00% – 0.04%`** / `0` draws |
+| Working set / Private commit memory | **`82.7 MB`** / **`79.9 MB`** |
 
 ---
 

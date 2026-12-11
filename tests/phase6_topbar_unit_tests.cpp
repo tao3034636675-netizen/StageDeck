@@ -1005,6 +1005,24 @@ void testAppNameResolutionAndTopBarLiquidGlassPopups() {
             check(cornerOutA < 75 && cornerInA >= 180,
                 "ControlCenter Apple Squircle rounds 22 DIP corners smoothly without sharp clipping");
 
+            // Regression: outer shadow must decay to exact 0 alpha well before the rectangular HWND canvas border
+            // (eliminates the visible dark square halo clipped by popupPadPx=22 DIP around glass popups).
+            uint8_t maxEdgeA = 0;
+            const int pw = static_cast<int>(px.width);
+            const int ph = static_cast<int>(px.height);
+            for (int inset = 0; inset <= 3; ++inset) {
+                for (int x = inset; x < pw - inset; ++x) {
+                    maxEdgeA = (std::max)(maxEdgeA, alphaAt(x, inset));
+                    maxEdgeA = (std::max)(maxEdgeA, alphaAt(x, ph - 1 - inset));
+                }
+                for (int y = inset; y < ph - inset; ++y) {
+                    maxEdgeA = (std::max)(maxEdgeA, alphaAt(inset, y));
+                    maxEdgeA = (std::max)(maxEdgeA, alphaAt(pw - 1 - inset, y));
+                }
+            }
+            check(maxEdgeA == 0,
+                "ControlCenter Liquid Glass outer shadow reaches exact 0 alpha before rectangular canvas edge (zero square halo)");
+
             int brightUiPx = 0;
             int blueTilePx = 0;
             for (int y = pad + 18; y < pad + bodyH - 18; ++y) {
@@ -1468,10 +1486,18 @@ void testResourceLeakAndSharedGpuRegression() {
         if (capDev.init(dummyGlass) && capDev.d3dDevice() && targetWin) {
             CaptureService cap(capDev.d3dDevice(), dummyGlass, WM_APP + 190);
             HANDLE self = GetCurrentProcess();
+            const DWORD selfPid = GetCurrentProcessId();
+            // Warm up one-time process-wide Shell system image list (SHGetImageList) before measuring churn delta.
+            {
+                const CaptureSource sWarm[1]{ CaptureSource{ targetWin, selfPid, false } };
+                cap.setSources(sWarm);
+                cap.captureSnapshotNow(targetWin, selfPid, 40);
+                cap.update();
+                cap.clear();
+            }
             const DWORD gdi0 = GetGuiResources(self, GR_GDIOBJECTS);
             const DWORD usr0 = GetGuiResources(self, GR_USEROBJECTS);
             const int thr0 = countCurrentProcessThreads();
-            const DWORD selfPid = GetCurrentProcessId();
 
             for (int i = 0; i < 15; ++i) {
                 const CaptureSource sOn[1]{ CaptureSource{ targetWin, selfPid, false } };
@@ -1479,6 +1505,15 @@ void testResourceLeakAndSharedGpuRegression() {
                 cap.captureSnapshotNow(targetWin, selfPid, 40);
                 cap.update();
                 cap.clear();
+            }
+            // Allow WinRT WGC fallback session asynchronous teardown to finish before sampling USER/GDI counts.
+            for (int w = 0; w < 8; ++w) {
+                MSG dm{};
+                while (PeekMessageW(&dm, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&dm);
+                    DispatchMessageW(&dm);
+                }
+                Sleep(15);
             }
 
             const DWORD gdi1 = GetGuiResources(self, GR_GDIOBJECTS);
@@ -1702,6 +1737,1195 @@ void testRealTimeWgcLiveBackdropAndOpenCloseLeakRegression() {
     if (SUCCEEDED(comHr)) CoUninitialize();
 }
 
+void testDesktopDrawerDragReorderAndPersistence() {
+    std::printf("[Test 16] DesktopDrawer iOS-style long-press drag reorder, reflow, cancel & JSON persistence\n");
+
+    // 1. Pure DesktopDrawerController drag forward, backward, smooth reflow, cancel & settle to idle
+    {
+        DesktopDrawerController ctrl;
+        DrawerConfig cfg{};
+        cfg.autoShowOnEmptyStage = true;
+        cfg.reducedMotion = false;
+        ctrl.setConfig(cfg, RectF{ 0.0f, 0.0f, 1920.0f, 1080.0f }, RectF{ 0.0f, 36.0f, 1920.0f, 1040.0f }, 1.5f);
+        std::vector<DesktopDrawerItem> items;
+        for (int i = 0; i < 6; ++i) {
+            DesktopDrawerItem it{};
+            it.id = L"item_" + std::to_wstring(i);
+            it.displayName = L"文件_" + std::to_wstring(i);
+            it.parsingPath = L"C:\\Desktop\\File_" + std::to_wstring(i);
+            items.push_back(std::move(it));
+        }
+        ctrl.setItems(items);
+        ctrl.onStageEmptyChanged(true, 100.0);
+        for (int i = 0; i < 45; ++i) ctrl.tick(116.0 + i * 16.0);
+
+        const auto snap0 = ctrl.buildSnapshot();
+        check(snap0.tiles.size() == 6, "DesktopDrawerController renders all 6 initial tiles");
+        const RectF slot0 = snap0.tiles[0].tileRectLocal;
+        const RectF slot4 = snap0.tiles[4].tileRectLocal;
+        const RectF slot1 = snap0.tiles[1].tileRectLocal;
+
+        // Begin dragging slot 0 -> lift animation starts
+        const bool started = ctrl.beginTileDrag(0, (slot0.left + slot0.right) * 0.5f, (slot0.top + slot0.bottom) * 0.5f, 900.0);
+        check(started && ctrl.isTileDragging(), "beginTileDrag enters active drag state");
+        ctrl.tick(990.0);
+        const auto snapLifted = ctrl.buildSnapshot();
+        check(snapLifted.dragActive && !snapLifted.tiles.empty() && snapLifted.tiles.back().isDragged &&
+              snapLifted.tiles.back().itemIndex == 0 && snapLifted.tiles.back().liftProgress > 0.4f &&
+              snapLifted.tiles.back().hoverScale > 1.05f,
+            "Dragged tile is emitted last on top with smooth lift scale");
+
+        // Drag slot 0 onto slot 4 -> live reflow animates neighbors smoothly toward shifted slots
+        ctrl.updateTileDragLocal((slot4.left + slot4.right) * 0.5f, (slot4.top + slot4.bottom) * 0.5f, 1000.0);
+        check(ctrl.dragTargetIndex() == 4, "Dragging tile 0 over slot 4 updates dragTargetIndex to 4");
+        ctrl.tick(1060.0);
+        const auto snapMid = ctrl.buildSnapshot();
+        bool item1MidShifted = false;
+        for (const auto& tv : snapMid.tiles) {
+            if (tv.itemIndex == 1) {
+                item1MidShifted = (tv.tileRectLocal.left < slot1.left - 4.0f && tv.tileRectLocal.left > slot0.left + 4.0f);
+            }
+        }
+        check(item1MidShifted && snapMid.dragPlaceholderRectLocal.width() > 20.0f,
+            "Neighboring tile glides smoothly mid-reflow and placeholder rect marks drop target");
+
+        // Release -> commits reorder: [item_1, item_2, item_3, item_4, item_0, item_5]
+        const auto endFwd = ctrl.endTileDrag(1100.0, false);
+        check(endFwd.wasDragging && endFwd.committed && endFwd.fromIndex == 0 && endFwd.toIndex == 4,
+            "Releasing forward drag commits 0 -> 4 reorder");
+        check(ctrl.items().size() == 6 &&
+              ctrl.items()[0].id == L"item_1" &&
+              ctrl.items()[3].id == L"item_4" &&
+              ctrl.items()[4].id == L"item_0" &&
+              ctrl.items()[5].id == L"item_5",
+            "Controller item order matches exact forward drag rotation");
+
+        // Advance settle animation -> returns cleanly to idle (0% idle CPU)
+        for (int i = 0; i < 20; ++i) ctrl.tick(1116.0 + i * 16.0);
+        check(!ctrl.isAnimating() && ctrl.buildSnapshot().settlingTileIndex == -1,
+            "Post-drop settle finishes cleanly with zero lingering animations");
+
+        // Drag backward (index 4 -> index 1), then cancel -> order must remain unchanged
+        const auto snapBeforeCancel = ctrl.buildSnapshot();
+        const RectF r4 = snapBeforeCancel.tiles[4].tileRectLocal;
+        const RectF r1 = snapBeforeCancel.tiles[1].tileRectLocal;
+        ctrl.beginTileDrag(4, (r4.left + r4.right) * 0.5f, (r4.top + r4.bottom) * 0.5f, 1600.0);
+        ctrl.updateTileDragLocal((r1.left + r1.right) * 0.5f, (r1.top + r1.bottom) * 0.5f, 1640.0);
+        check(ctrl.dragTargetIndex() == 1, "Backward drag over slot 1 updates dragTargetIndex to 1");
+        const auto endCan = ctrl.endTileDrag(1680.0, true);
+        check(endCan.wasDragging && !endCan.committed && ctrl.items()[4].id == L"item_0",
+            "Cancelled drag leaves item order completely untouched");
+    }
+
+    // 2. DesktopItemsBridge::applyCustomOrder handles custom order + newly created files + deleted files
+    {
+        std::vector<DesktopBridgeRecord> recs;
+        auto mk = [](const wchar_t* id, const wchar_t* name) {
+            DesktopBridgeRecord r{};
+            r.item.id = id;
+            r.item.displayName = name;
+            r.item.parsingPath = id;
+            return r;
+        };
+        recs.push_back(mk(L"::{645ff040-5081-101b-9f08-00aa002f954e}", L"回收站"));
+        recs.push_back(mk(L"c:\\desktop\\alpha.txt", L"alpha"));
+        recs.push_back(mk(L"c:\\desktop\\beta.txt", L"beta"));
+        recs.push_back(mk(L"c:\\desktop\\new_file.txt", L"new_file"));
+
+        const std::vector<std::wstring> savedOrder{
+            L"c:\\desktop\\beta.txt",
+            L"c:\\desktop\\deleted_old.txt",
+            L"::{645ff040-5081-101b-9f08-00aa002f954e}",
+            L"c:\\desktop\\alpha.txt",
+        };
+        DesktopItemsBridge::applyCustomOrder(recs, savedOrder);
+        check(recs.size() == 4 &&
+              recs[0].item.id == L"c:\\desktop\\beta.txt" &&
+              recs[1].item.id == L"::{645ff040-5081-101b-9f08-00aa002f954e}" &&
+              recs[2].item.id == L"c:\\desktop\\alpha.txt" &&
+              recs[3].item.id == L"c:\\desktop\\new_file.txt",
+            "applyCustomOrder respects saved positions, ignores deleted IDs, and appends new items");
+    }
+
+    // 3. AppSettings JSON persistence roundtrip for desktopDrawerItemOrder
+    {
+        stagedeck::config::AppSettings orig = stagedeck::config::AppSettings::defaults();
+        orig.desktopDrawerItemOrder = {
+            L"c:\\users\\demo\\desktop\\常用项目",
+            L"::{645ff040-5081-101b-9f08-00aa002f954e}",
+            L"c:\\users\\demo\\desktop\\Steam.lnk",
+        };
+        std::string json;
+        stagedeck::config::AppSettings loaded = stagedeck::config::AppSettings::defaults();
+        std::string err;
+        const bool okSer = stagedeck::config::serializeSettingsJson(orig, json);
+        const bool okDes = stagedeck::config::deserializeSettingsJson(json, loaded, &err);
+        check(okSer && okDes && loaded.desktopDrawerItemOrder == orig.desktopDrawerItemOrder,
+            "AppSettings JSON roundtrip preserves desktopDrawerItemOrder with CJK and GUID IDs");
+    }
+
+    // 4. DesktopDrawerOverlay live reorder updates records, fires onOrderChanged, renders GPU pixels & resets cleanly
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        DesktopDrawerOverlay drawer;
+        std::vector<std::wstring> lastSavedOrder;
+        int orderCallbacks = 0;
+        DesktopDrawerCallbacks cbs{};
+        cbs.onOrderChanged = [&](const std::vector<std::wstring>& ord) {
+            lastSavedOrder = ord;
+            ++orderCallbacks;
+        };
+        RECT mon{ 0, 0, 1280, 720 };
+        RECT wa{ 0, 0, 1280, 680 };
+        check(drawer.start(mon, wa, 1.5f, std::move(cbs), true),
+            "DesktopDrawerOverlay starts cleanly for drag-reorder test");
+
+        std::vector<DesktopBridgeRecord> recs;
+        for (int i = 0; i < 5; ++i) {
+            DesktopBridgeRecord rec{};
+            rec.item.id = L"c:\\desktop\\doc_" + std::to_wstring(i);
+            rec.item.displayName = L"文档_" + std::to_wstring(i);
+            rec.item.parsingPath = rec.item.id;
+            auto ico = std::make_shared<PreviewPixels>();
+            ico->width = 48;
+            ico->height = 48;
+            ico->bgra.resize(48u * 48u * 4u, 220);
+            rec.icon = ico;
+            recs.push_back(std::move(rec));
+        }
+        drawer.setTestExternalItems(std::move(recs));
+        drawer.setStageEmptyContext(true);
+
+        const bool moved = drawer.injectTestTileDragReorder(0, 3);
+        check(moved && orderCallbacks == 1 && lastSavedOrder.size() == 5 &&
+              lastSavedOrder[0] == L"c:\\desktop\\doc_1" &&
+              lastSavedOrder[3] == L"c:\\desktop\\doc_0" &&
+              drawer.recordsForTest().size() == 5 &&
+              drawer.recordsForTest()[3].item.id == L"c:\\desktop\\doc_0",
+            "DesktopDrawerOverlay drag reorder updates live records and persists new order via callback");
+
+        PreviewPixels px{};
+        check(drawer.renderSheetToPixelsForTest(px) && px.width > 100 && px.height > 100,
+            "DesktopDrawerOverlay renders clean GPU Liquid Glass sheet after drag reorder");
+
+        drawer.resetCustomItemOrder();
+        check(orderCallbacks == 2 && lastSavedOrder.empty() && drawer.customItemOrder().empty(),
+            "resetCustomItemOrder clears persisted order and fires callback");
+        drawer.stop();
+    }
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void testDynamicWallpaperContrastAndHysteresis() {
+    std::printf("[Test 17] Dynamic Wallpaper Engine top-strip luminance (manga/light/dark) & anti-flicker hysteresis\n");
+
+    // 1. High-contrast black-and-white manga top strip (63% white paper RGB(240,240,240) + 37% dark ink RGB(18,18,18))
+    //    Old sRGB-average code crushed this to ~0.356 (< 0.45) and wrongly drew invisible white text.
+    const int w = 384;
+    const int h = 24;
+    std::vector<uint8_t> mangaStrip(static_cast<size_t>(w) * h * 4u, 255u);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const bool isInk = ((x % 100) < 37);
+            const uint8_t v = isInk ? 18u : 240u;
+            const size_t off = (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4u;
+            mangaStrip[off + 0] = v;
+            mangaStrip[off + 1] = v;
+            mangaStrip[off + 2] = v;
+            mangaStrip[off + 3] = 255u;
+        }
+    }
+    const float mangaLum = TopBarController::computeLinearLuminanceFromBgraStrip(mangaStrip.data(), w, h, w * 4);
+    TopBarController ctrl;
+    ctrl.setWallpaperLuminance(mangaLum, false);
+    check(mangaLum >= 0.50f && ctrl.useDarkForeground(),
+        "Black-and-white manga wallpaper computes true linear luminance >= 0.50 and selects black TopBar text");
+
+    // 2. Dark cyberpunk / night strip selects white text
+    std::vector<uint8_t> darkStrip(static_cast<size_t>(w) * h * 4u, 255u);
+    for (size_t i = 0; i + 3 < darkStrip.size(); i += 4) {
+        darkStrip[i + 0] = 48u;
+        darkStrip[i + 1] = 32u;
+        darkStrip[i + 2] = 26u;
+        darkStrip[i + 3] = 255u;
+    }
+    const float darkLum = TopBarController::computeLinearLuminanceFromBgraStrip(darkStrip.data(), w, h, w * 4);
+    ctrl.setWallpaperLuminance(darkLum, false);
+    check(darkLum < 0.05f && !ctrl.useDarkForeground(),
+        "Dark wallpaper strip computes low linear luminance and selects white TopBar text");
+
+    // 3. Soft light gray / pastel wallpaper selects black text (high contrast)
+    ctrl.setWallpaperSampleColor(172, 175, 180);
+    check(ctrl.useDarkForeground(),
+        "Soft light gray wallpaper RGB(172,175,180) selects readable black TopBar text");
+
+    // 4. Anti-flicker hysteresis band (default threshold=0.34, halfBand=0.04 -> enter darkText >= 0.38, leave <= 0.30)
+    ctrl.setWallpaperLuminance(0.10f, false); // Start in white-text mode
+    check(!ctrl.useDarkForeground(), "Start in white-text mode on dark background");
+    const bool flipMidUp = ctrl.setWallpaperLuminance(0.35f, true);
+    check(!flipMidUp && !ctrl.useDarkForeground(),
+        "Hysteresis holds white text at 0.35 (< 0.38) to prevent animated wallpaper flicker");
+    const bool flipBright = ctrl.setWallpaperLuminance(0.42f, true);
+    check(flipBright && ctrl.useDarkForeground(),
+        "Crossing above 0.38 smoothly switches to black text and reports changed=true");
+    const bool flipMidDown = ctrl.setWallpaperLuminance(0.32f, true);
+    check(!flipMidDown && ctrl.useDarkForeground(),
+        "Hysteresis holds black text at 0.32 (> 0.30) to prevent animated wallpaper flicker");
+    const bool flipDark = ctrl.setWallpaperLuminance(0.25f, true);
+    check(flipDark && !ctrl.useDarkForeground(),
+        "Crossing below 0.30 smoothly switches back to white text and reports changed=true");
+}
+
+void testAsyncPrintWindowScrollLatencyAndZeroLeak() {
+    std::printf("[Test 18] Async PrintWindow off-UI-thread scroll latency (<5ms), delivery & zero leak\n");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    HWND dummyHost = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC",
+        L"SD_ScrollCapHost", WS_POPUP, -2000, -2000, 120, 120,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    std::vector<HWND> wins;
+    for (int i = 0; i < 6; ++i) {
+        HWND hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC",
+            L"SD_ScrollWin", WS_POPUP | WS_VISIBLE | SS_WHITERECT,
+            -1800 + i * 24, -1800 + i * 24, 360, 240,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (hw) {
+            UpdateWindow(hw);
+            wins.push_back(hw);
+        }
+    }
+    check(dummyHost != nullptr && wins.size() == 6, "Created 6 real visible Win32 test windows for scroll latency check");
+
+    LiquidGlassSurface capDev;
+    const bool devOk = dummyHost && capDev.init(dummyHost) && capDev.d3dDevice() != nullptr;
+    check(devOk, "D3D11 device initialized for CaptureService scroll regression test");
+
+    if (devOk && wins.size() == 6) {
+        HANDLE self = GetCurrentProcess();
+        const DWORD selfPid = GetCurrentProcessId();
+        const DWORD gdi0 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr0 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr0 = countCurrentProcessThreads();
+
+        {
+            CaptureService cap(capDev.d3dDevice(), dummyHost, WM_APP + 195);
+
+            // Pre-register all 6 sources (like allModelSources_ in StageDeck) so icons are cached once.
+            std::vector<CaptureSource> srcs;
+            srcs.reserve(wins.size());
+            for (HWND hw : wins) {
+                srcs.push_back(CaptureSource{ hw, selfPid, false });
+            }
+            cap.setSources(srcs);
+
+            // Simulate 20 rapid mouse-wheel scroll slot crossings while interactionBusy=true.
+            // Previously synchronous PrintWindow on UI thread froze 150-350ms per slot crossing!
+            cap.setInteractionBusy(true);
+            double maxCallMs = 0.0;
+            const auto tLoop0 = std::chrono::steady_clock::now();
+            for (int step = 0; step < 20; ++step) {
+                const int startIdx = step % 3; // slides 4-card visible window across 6 sources
+                for (int i = 0; i < 6; ++i) {
+                    srcs[static_cast<size_t>(i)].captureAllowed = (i >= startIdx && i < startIdx + 4);
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                cap.setSources(srcs);
+                cap.update();
+                const double callMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (callMs > maxCallMs) maxCallMs = callMs;
+            }
+            const double total20Ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tLoop0).count();
+            std::printf("  Scroll 20x setSources+update: max=%.3fms total=%.3fms\n", maxCallMs, total20Ms);
+            check(maxCallMs < 5.0, "Single setSources+update during scroll takes < 5.0ms on UI thread");
+            check(total20Ms < 40.0, "20 rapid scroll slot crossings complete in < 40.0ms total on UI thread");
+
+            // End scroll interaction and verify async PrintWindow worker delivers all 4 visible frames cleanly.
+            for (int i = 0; i < 6; ++i) {
+                srcs[static_cast<size_t>(i)].captureAllowed = (i < 4);
+            }
+            cap.setSources(srcs);
+            cap.setInteractionBusy(false);
+
+            int readyCount = 0;
+            const auto tWait0 = std::chrono::steady_clock::now();
+            while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWait0).count() < 1200.0) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                cap.update();
+                readyCount = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const PreviewImage f = cap.frame(wins[static_cast<size_t>(i)]);
+                    if (f && f.width >= 300 && f.height >= 200) ++readyCount;
+                }
+                if (readyCount == 4) break;
+                Sleep(10);
+            }
+            std::printf("  Async PrintWindow delivered %d/4 visible frames (in %.1fms)\n",
+                readyCount,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWait0).count());
+            check(readyCount == 4, "Async PrintWindow worker delivers all 4 visible window thumbnails cleanly");
+
+            cap.clear();
+            Sleep(30);
+        }
+
+        const DWORD gdi1 = GetGuiResources(self, GR_GDIOBJECTS);
+        const DWORD usr1 = GetGuiResources(self, GR_USEROBJECTS);
+        const int thr1 = countCurrentProcessThreads();
+        std::printf("  Async CaptureService teardown delta: Thr=%d GDI=%lld USER=%lld\n",
+            thr1 - thr0,
+            static_cast<long long>(gdi1) - static_cast<long long>(gdi0),
+            static_cast<long long>(usr1) - static_cast<long long>(usr0));
+        check(thr1 - thr0 <= 2, "Async CaptureService joins pwWorker cleanly (Thr delta <= 2)");
+        check(static_cast<long long>(gdi1) - static_cast<long long>(gdi0) <= 4,
+            "Async CaptureService releases ReusableDib cleanly (GDI delta <= 4)");
+        check(static_cast<long long>(usr1) - static_cast<long long>(usr0) <= 4,
+            "Async CaptureService leaks <= 4 USER objects");
+    }
+
+    for (HWND hw : wins) {
+        if (hw) DestroyWindow(hw);
+    }
+    capDev.shutdown();
+    if (dummyHost) DestroyWindow(dummyHost);
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void testPopupOutsideWatchStabilityAndFrostedGlassContrast() {
+    std::printf("[Test 19] TopBar popup outside-watch stability (no 50-100ms self-close) & clear Apple Liquid Glass optics\n");
+
+    // 1. Deterministic state-machine tests for evaluatePopupOutsideWatch
+    {
+        TopBarOverlay::PopupOutsideWatchState st{};
+        bool needFlush = false;
+        // Scenario A: Opening click held down for 150ms while cursor drifts out -> must NEVER self-close!
+        TopBarOverlay::armPopupOutsideWatchState(st, 1000ULL, false, true);
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1030ULL, 1000ULL, 0ULL, false, false, true, true, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen && !needFlush,
+            "Held opening click inside grace window keeps popup open");
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1130ULL, 1000ULL, 0ULL, false, false, true, true, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen && !needFlush,
+            "Held opening click past 120ms grace window still keeps popup open (never treated as fresh outside click)");
+        // Releasing opening button at t=1160ms must keep open and trigger mouse latch flush
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1160ULL, 1000ULL, 0ULL, false, false, false, true, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen && needFlush,
+            "Releasing opening click stays open and flushes stale 0x0001 latch");
+        // Immediately after release (<80ms), residual fast-click latch must still keep open
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1200ULL, 1000ULL, 0ULL, false, false, false, true, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen,
+            "Residual latch within 80ms after opening release never self-closes popup");
+        // Real new click INSIDE safe region (bar icon / popup / bridge) must keep open
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1300ULL, 1000ULL, 0ULL, false, false, true, false, true, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen,
+            "New click inside safe bar/popup/bridge region keeps popup open");
+        // Release that inside click
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1340ULL, 1000ULL, 0ULL, false, false, false, false, true, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen && needFlush,
+            "Releasing inside click keeps popup open");
+        // Real new click OUTSIDE dismisses immediately
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 1450ULL, 1000ULL, 0ULL, false, false, true, false, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::DismissOutsideClick,
+            "Fresh click outside safe region dismisses popup cleanly");
+
+        // Scenario B: Ultra-fast trackpad tap outside (>80ms after release, >200ms after open) dismisses cleanly
+        TopBarOverlay::armPopupOutsideWatchState(st, 2000ULL, false, false);
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 2260ULL, 2000ULL, 0ULL, false, false, false, true, false, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::DismissOutsideClick,
+            "Ultra-fast outside tap (>200ms after open & >80ms after release) dismisses cleanly");
+
+        // Scenario C: Stuck VK_ESCAPE at open must NOT self-close; genuine rising-edge Escape DOES close
+        TopBarOverlay::armPopupOutsideWatchState(st, 3000ULL, true, false);
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 3150ULL, 3000ULL, 0ULL, false, true, false, false, true, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen,
+            "Already-down VK_ESCAPE at popup open does not self-close (requires rising edge)");
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 3180ULL, 3000ULL, 0ULL, false, false, false, false, true, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::KeepOpen,
+            "Releasing VK_ESCAPE keeps popup open");
+        check(TopBarOverlay::evaluatePopupOutsideWatch(st, 3220ULL, 3000ULL, 0ULL, false, true, false, false, true, &needFlush)
+              == TopBarOverlay::PopupOutsideWatchDecision::DismissEscape,
+            "Fresh rising-edge VK_ESCAPE dismisses popup cleanly");
+    }
+
+    // 2. Live TopBarOverlay 400ms persistence test (ControlCenter + TrayAppMenu stay open across outside-watch ticks)
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        TopBarOverlay ov;
+        RECT mon{ 0, 0, 1920, 1080 };
+        check(ov.start(mon, 1.5f, {}, true), "Live TopBarOverlay starts cleanly for stability test");
+        ov.controller().setWallpaperSampleColor(240, 210, 224); // Light sakura mode
+        ov.injectTestForeground(false, L"Antigravity", false);
+
+        RectF ccRc{};
+        for (const auto& it : ov.controller().rightItems()) {
+            if (it.id == TopBarHitId::ControlCenter) ccRc = it.rect;
+        }
+        const LPARAM lpCc = MAKELPARAM(static_cast<int>(centerX(ccRc)), static_cast<int>(centerY(ccRc)));
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpCc);
+        check(ov.controller().openPopup() == TopBarPopupKind::ControlCenter && IsWindowVisible(ov.popupHwnd()),
+            "ControlCenter opens visibly on WM_LBUTTONDOWN");
+
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 360.0) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(10);
+        }
+        check(ov.controller().openPopup() == TopBarPopupKind::ControlCenter && IsWindowVisible(ov.popupHwnd()),
+            "ControlCenter remains stably open across 360ms of live kTimerPopupOutsideWatch ticks (zero 50-100ms self-close)");
+
+        if (!g_dumpVisualsDir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(g_dumpVisualsDir, ec);
+            ov.setTestIsolateExternalActions(true);
+            ov.renderPopup(true);
+            savePreviewPixelsPng(ov.lastPopupBitmap(),
+                (std::filesystem::path(g_dumpVisualsDir) / "control_center_light_frosted.png").wstring());
+        }
+
+        check(ov.injectTestEscape() && ov.controller().openPopup() == TopBarPopupKind::None && !IsWindowVisible(ov.popupHwnd()),
+            "Escape dismisses ControlCenter cleanly");
+        ov.stop();
+    }
+
+    // 3. GPU True Apple WWDC25 Transparent Liquid Glass optical verification (crystal transparency + glossy specular rim)
+    {
+        HWND glassHw = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"STATIC", L"SD_ClearLiquidGlassTest", WS_POPUP,
+            80, 80, 360, 260, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        LiquidGlassSurface glass;
+        if (glassHw && glass.init(glassHw) && glass.hasGpuPipeline()) {
+            check(glass.ensureSwapChainSize(360, 260), "Clear Liquid Glass optical test surface creates swapchain");
+
+            auto makeParams = [](bool darkTheme) -> LiquidGlassFrameParams {
+                LiquidGlassFrameParams p{};
+                p.anchorX = 180.0f;
+                p.anchorY = 130.0f;
+                p.cardWidth = 300.0f;
+                p.cardHeight = 200.0f;
+                p.cornerRadiusPx = 24.0f;
+                p.smoothRatio = 1.60f;
+                p.squircleExp = 3.8f;
+                p.opacity = 1.0f;
+                p.meniscusAxis = GlassMeniscusAxis::BottomDome;
+                p.darkTheme = darkTheme;
+                p.dpiScale = 1.5f;
+                p.bevelWidthDip = 22.0f;
+                p.refractOffsetDip = 18.0f;
+                return p;
+            };
+
+            // Vivid two-tone sakura-pink (left) + turquoise-sky (right) backdrop:
+            // True transparent Liquid Glass must preserve >= 70% of underlying color separation (never turn into opaque white plastic!)
+            std::vector<uint8_t> vividBg(360u * 260u * 4u, 0);
+            for (int y = 0; y < 260; ++y) {
+                for (int x = 0; x < 360; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * 360u + static_cast<size_t>(x)) * 4u;
+                    const bool leftHalf = (x < 180);
+                    vividBg[i + 0] = leftHalf ? 184 : 210; // B
+                    vividBg[i + 1] = leftHalf ? 120 : 185; // G
+                    vividBg[i + 2] = leftHalf ? 228 : 95;  // R
+                    vividBg[i + 3] = 255;
+                }
+            }
+            glass.uploadBgRgbaPixels(360, 260, vividBg.data());
+            const float rawRedDelta = 228.0f - 95.0f; // 133
+
+            PreviewPixels pxLight{}, pxDark{};
+            check(glass.render(makeParams(false), &pxLight, true),
+                "Light Apple Liquid Glass renders cleanly over vivid two-tone backdrop");
+            check(glass.render(makeParams(true), &pxDark, true),
+                "Dark Apple Liquid Glass renders cleanly over vivid two-tone backdrop");
+
+            auto meanRed = [](const PreviewPixels& px, int x0, int x1, int y0, int y1) -> float {
+                double s = 0.0;
+                int n = 0;
+                for (int y = y0; y < y1; y += 2) {
+                    for (int x = x0; x < x1; x += 2) {
+                        const size_t i = (static_cast<size_t>(y) * px.width + static_cast<size_t>(x)) * 4u;
+                        s += static_cast<double>(px.bgra[i + 2]);
+                        ++n;
+                    }
+                }
+                return static_cast<float>(s / (std::max)(1, n));
+            };
+            const float lightTransmit = (meanRed(pxLight, 70, 150, 80, 180) - meanRed(pxLight, 210, 290, 80, 180)) / rawRedDelta;
+            const float darkTransmit = (meanRed(pxDark, 70, 150, 80, 180) - meanRed(pxDark, 210, 290, 80, 180)) / rawRedDelta;
+            std::printf("  Clear Liquid Glass optical color transmission: light=%.1f%% dark=%.1f%%\n",
+                lightTransmit * 100.0f, darkTransmit * 100.0f);
+            check(lightTransmit >= 0.70f,
+                "Light Liquid Glass preserves >= 70% true optical transparency (crystal glass, not opaque white plastic)");
+            check(darkTransmit >= 0.65f,
+                "Dark Liquid Glass preserves >= 65% true optical transparency (smoked crystal glass, not solid dark card)");
+
+            // Verify bright glossy specular rim at top edge (y=31) vs exterior shadow (y=20)
+            auto lumaAt = [](const PreviewPixels& px, int x, int y) -> int {
+                const size_t i = (static_cast<size_t>(y) * px.width + static_cast<size_t>(x)) * 4u;
+                return static_cast<int>(px.bgra[i]) + static_cast<int>(px.bgra[i + 1]) + static_cast<int>(px.bgra[i + 2]);
+            };
+            const int topRimLuma = lumaAt(pxLight, 180, 31);
+            const int extShadowLuma = lumaAt(pxLight, 180, 20);
+            check(topRimLuma > extShadowLuma + 100,
+                "Apple Liquid Glass outer Squircle rim shines brightly with crisp specular glass highlight");
+
+            auto maxBorderAlpha = [](const PreviewPixels& px) -> uint8_t {
+                uint8_t m = 0;
+                const int w = static_cast<int>(px.width);
+                const int h = static_cast<int>(px.height);
+                auto aAt = [&](int x, int y) {
+                    return px.bgra[(static_cast<size_t>(y) * px.width + static_cast<size_t>(x)) * 4u + 3u];
+                };
+                for (int x = 0; x < w; ++x) {
+                    m = (std::max)(m, aAt(x, 0));
+                    m = (std::max)(m, aAt(x, h - 1));
+                }
+                for (int y = 0; y < h; ++y) {
+                    m = (std::max)(m, aAt(0, y));
+                    m = (std::max)(m, aAt(w - 1, y));
+                }
+                return m;
+            };
+            check(maxBorderAlpha(pxLight) == 0 && maxBorderAlpha(pxDark) == 0,
+                "Clear Liquid Glass outer shadow decays to exact 0 alpha at all 4 rectangular canvas borders");
+
+            if (!g_dumpVisualsDir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(g_dumpVisualsDir, ec);
+                savePreviewPixelsPng(pxLight,
+                    (std::filesystem::path(g_dumpVisualsDir) / "clear_liquid_glass_light.png").wstring());
+                savePreviewPixelsPng(pxDark,
+                    (std::filesystem::path(g_dumpVisualsDir) / "clear_liquid_glass_dark.png").wstring());
+            }
+        }
+        glass.shutdown();
+        if (glassHw) DestroyWindow(glassHw);
+    }
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void testMediaButtonAnimationsMorphKickAndZeroIdleRegression() {
+    std::printf("[Test 20] Media button animations: Play<->Pause morph, directional skip kick, ripple, Control Center & 0-idle settle\n");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        TopBarOverlay ov;
+        RECT mon{ 0, 0, 1920, 1080 };
+        check(ov.start(mon, 1.5f, {}, true), "Media anim test TopBarOverlay starts cleanly");
+        ov.setTestIsolateExternalActions(true);
+        ov.controller().setWallpaperSampleColor(195, 224, 232); // Light teal wallpaper like user's desktop
+        TopBarMetrics m = ov.controller().metrics();
+        m.mediaPlaying = false;
+        ov.controller().setMetrics(m);
+        ov.injectTestForeground(false, L"Antigravity", false);
+        // Settle initial state to Play (0.0)
+        for (int i = 0; i < 60; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        ov.renderBar(false);
+
+        RectF prevRc{}, playRc{}, nextRc{}, ccRc{};
+        for (const auto& it : ov.controller().rightItems()) {
+            if (it.id == TopBarHitId::MediaPrev) prevRc = it.rect;
+            if (it.id == TopBarHitId::MediaPlayPause) playRc = it.rect;
+            if (it.id == TopBarHitId::MediaNext) nextRc = it.rect;
+            if (it.id == TopBarHitId::ControlCenter) ccRc = it.rect;
+        }
+        check(prevRc.width() > 15.0f && playRc.width() > 15.0f && nextRc.width() > 15.0f,
+            "All 3 media buttons (Prev/PlayPause/Next) exist in TopBar rightItems");
+
+        auto cropRectPixels = [](const PreviewPixels& src, const RectF& rc) -> PreviewPixels {
+            PreviewPixels out{};
+            const int x0 = (std::max)(0, static_cast<int>(std::floor(rc.left)));
+            const int y0 = (std::max)(0, static_cast<int>(std::floor(rc.top)));
+            const int x1 = (std::min)(static_cast<int>(src.width), static_cast<int>(std::ceil(rc.right)));
+            const int y1 = (std::min)(static_cast<int>(src.height), static_cast<int>(std::ceil(rc.bottom)));
+            if (x1 <= x0 || y1 <= y0) return out;
+            out.width = static_cast<uint32_t>(x1 - x0);
+            out.height = static_cast<uint32_t>(y1 - y0);
+            out.bgra.resize(static_cast<size_t>(out.width) * out.height * 4u);
+            for (int y = y0; y < y1; ++y) {
+                const size_t srcOff = (static_cast<size_t>(y) * src.width + static_cast<size_t>(x0)) * 4u;
+                const size_t dstOff = (static_cast<size_t>(y - y0) * out.width) * 4u;
+                std::memcpy(&out.bgra[dstOff], &src.bgra[srcOff], static_cast<size_t>(out.width) * 4u);
+            }
+            return out;
+        };
+
+        auto diffPixelCount = [](const PreviewPixels& a, const PreviewPixels& b) -> int {
+            if (a.width != b.width || a.height != b.height || a.bgra.size() != b.bgra.size()) return -1;
+            int diff = 0;
+            for (size_t i = 0; i + 3 < a.bgra.size(); i += 4) {
+                const int d0 = std::abs(static_cast<int>(a.bgra[i + 0]) - static_cast<int>(b.bgra[i + 0]));
+                const int d1 = std::abs(static_cast<int>(a.bgra[i + 1]) - static_cast<int>(b.bgra[i + 1]));
+                const int d2 = std::abs(static_cast<int>(a.bgra[i + 2]) - static_cast<int>(b.bgra[i + 2]));
+                const int d3 = std::abs(static_cast<int>(a.bgra[i + 3]) - static_cast<int>(b.bgra[i + 3]));
+                if (d0 + d1 + d2 + d3 >= 40) ++diff;
+            }
+            return diff;
+        };
+
+        auto glyphCentroidX = [](const PreviewPixels& px) -> float {
+            double wx = 0.0;
+            double wsum = 0.0;
+            for (uint32_t y = 0; y < px.height; ++y) {
+                for (uint32_t x = 0; x < px.width; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * px.width + x) * 4u;
+                    const uint8_t a = px.bgra[i + 3];
+                    // Focus on opaque glyph stroke/fill (exclude faint capsule pill & hit alpha)
+                    if (a >= 160) {
+                        const double w = static_cast<double>(a);
+                        wx += w * static_cast<double>(x);
+                        wsum += w;
+                    }
+                }
+            }
+            return (wsum > 1.0) ? static_cast<float>(wx / wsum) : 0.0f;
+        };
+
+        const RectF trioRc{ prevRc.left - 4.0f, 0.0f, nextRc.right + 4.0f, ov.controller().barHeightPx() };
+        std::vector<PreviewPixels> lightFrames;
+        lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 0: Rest (Play)
+
+        const PreviewPixels playRestPx = cropRectPixels(ov.lastBarBitmap(), playRc);
+        const PreviewPixels prevRestPx = cropRectPixels(ov.lastBarBitmap(), prevRc);
+        const PreviewPixels nextRestPx = cropRectPixels(ov.lastBarBitmap(), nextRc);
+        const float prevRestCx = glyphCentroidX(prevRestPx);
+        const float nextRestCx = glyphCentroidX(nextRestPx);
+
+        // 1. Smooth hover & magnetic directional lean on Next
+        const LPARAM lpNext = MAKELPARAM(static_cast<int>(centerX(nextRc)), static_cast<int>(centerY(nextRc)));
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, lpNext);
+        ov.stepMediaAnimForTest(0.035);
+        const auto midHov = ov.currentBarMediaAnim();
+        check(midHov.buttons[2].hover > 0.08f && midHov.buttons[2].hover < 0.95f,
+            "Hover on MediaNext interpolates smoothly via spring (not harsh binary pop)");
+        for (int i = 0; i < 30; ++i) ov.stepMediaAnimForTest(1.0 / 120.0);
+        const auto settledHov = ov.currentBarMediaAnim();
+        check(settledHov.buttons[2].hover > 0.92f && settledHov.buttons[2].kickX > 0.65f && settledHov.buttons[2].scale > 1.02f,
+            "Hover on MediaNext reaches smooth capsule + rightward magnetic directional hint + micro lift");
+        lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 1: Hover Next
+
+        // Leave hover cleanly
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(4, 18));
+        for (int i = 0; i < 50; ++i) ov.stepMediaAnimForTest(1.0 / 120.0);
+
+        // 2. Click Play -> Pause: instant tactile press squash + optimistic toggle + geometric morph + twist + rebound
+        const LPARAM lpPlay = MAKELPARAM(static_cast<int>(centerX(playRc)), static_cast<int>(centerY(playRc)));
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, lpPlay);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpPlay);
+        check(ov.controller().metrics().mediaPlaying == true,
+            "Clicking MediaPlayPause applies 0ms optimistic playback toggle immediately");
+        ov.stepMediaAnimForTest(0.025);
+        const auto playDown = ov.currentBarMediaAnim();
+        check(playDown.buttons[1].scale < 0.91f && playDown.buttons[1].pillScale < 0.97f && playDown.buttons[1].rippleAlpha > 0.35f,
+            "Pointer-down on Play/Pause immediately squashes icon & pill and triggers expanding glass ripple");
+        lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 2: Press down + ripple start
+
+        // Release mouse -> elastic spring rebound & mid-morph
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpPlay);
+        float peakReboundScale = 0.0f;
+        float peakTwist = 0.0f;
+        PreviewPixels playMidPx{};
+        bool capturedMid = false;
+        for (int i = 0; i < 85; ++i) {
+            ov.stepMediaAnimForTest(1.0 / 120.0);
+            const auto st = ov.currentBarMediaAnim();
+            peakReboundScale = (std::max)(peakReboundScale, st.buttons[1].scale);
+            peakTwist = (std::max)(peakTwist, std::fabs(st.playMorphTwistDeg));
+            if (!capturedMid && st.playPauseMorph >= 0.42f && st.playPauseMorph <= 0.72f) {
+                capturedMid = true;
+                playMidPx = cropRectPixels(ov.lastBarBitmap(), playRc);
+                lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 3: Mid-morph + twist + ripple
+            }
+            if (i == 16) {
+                lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 4: Rebound bloom
+            }
+        }
+        const auto playSettled = ov.currentBarMediaAnim();
+        const PreviewPixels pauseSettledPx = cropRectPixels(ov.lastBarBitmap(), playRc);
+        lightFrames.push_back(cropRectPixels(ov.lastBarBitmap(), trioRc)); // Frame 5: Settled Pause
+
+        check(capturedMid && peakTwist >= 9.0f,
+            "Play->Pause geometric morph passes smoothly through intermediate frames with subtle rotational twist");
+        check(peakReboundScale > 1.07f,
+            "Releasing Play/Pause produces crisp elastic spring rebound overshoot before settling");
+        check(std::fabs(playSettled.playPauseMorph - 1.0f) < 0.02f && std::fabs(playSettled.playMorphTwistDeg) < 0.5f &&
+              playSettled.buttons[1].rippleAlpha < 0.01f,
+            "Play->Pause morph, twist, and tap ripple settle cleanly to Pause state");
+
+        const int diffPlayToPause = diffPixelCount(playRestPx, pauseSettledPx);
+        const int diffPlayToMid = diffPixelCount(playRestPx, playMidPx);
+        const int diffMidToPause = diffPixelCount(playMidPx, pauseSettledPx);
+        std::printf("  Media morph pixel diffs: Play<->Pause=%d Play<->Mid=%d Mid<->Pause=%d (peakScale=%.3f peakTwist=%.1fdeg)\n",
+            diffPlayToPause, diffPlayToMid, diffMidToPause, peakReboundScale, peakTwist);
+        check(diffPlayToPause >= 40 && diffPlayToMid >= 30 && diffMidToPause >= 30,
+            "Rendered Play/Pause mid-morph frame is geometrically distinct from both Play and Pause frames");
+
+        // 3. Click Prev: leftward staggered double-chevron kick + stop-bar stretch + left pixel centroid shift
+        const LPARAM lpPrev = MAKELPARAM(static_cast<int>(centerX(prevRc)), static_cast<int>(centerY(prevRc)));
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, lpPrev);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpPrev);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpPrev);
+        float minPrevLead = 0.0f;
+        float minPrevTrail = 0.0f;
+        float minPrevBarShift = 0.0f;
+        float maxPrevBarSy = 1.0f;
+        float minPrevCentroid = prevRestCx;
+        PreviewPixels prevPeakTrio{};
+        for (int i = 0; i < 45; ++i) {
+            ov.stepMediaAnimForTest(1.0 / 120.0);
+            const auto st = ov.currentBarMediaAnim();
+            if (st.buttons[0].kickX < minPrevLead) {
+                minPrevLead = st.buttons[0].kickX;
+                prevPeakTrio = cropRectPixels(ov.lastBarBitmap(), trioRc);
+            }
+            minPrevTrail = (std::min)(minPrevTrail, st.buttons[0].trailKickX);
+            minPrevBarShift = (std::min)(minPrevBarShift, st.buttons[0].barShiftX);
+            maxPrevBarSy = (std::max)(maxPrevBarSy, st.buttons[0].barScaleY);
+            const float cxNow = glyphCentroidX(cropRectPixels(ov.lastBarBitmap(), prevRc));
+            minPrevCentroid = (std::min)(minPrevCentroid, cxNow);
+        }
+        lightFrames.push_back(prevPeakTrio); // Frame 6: Prev peak kick
+        std::printf("  Prev kick physics: lead=%.2f trail=%.2f barShift=%.2f barSy=%.2f centroidShift=%.2fpx\n",
+            minPrevLead, minPrevTrail, minPrevBarShift, maxPrevBarSy, minPrevCentroid - prevRestCx);
+        check(minPrevLead <= -1.4f && minPrevTrail <= -0.8f && minPrevLead < minPrevTrail - 0.30f &&
+              minPrevBarShift <= -0.70f && maxPrevBarSy >= 1.12f,
+            "Prev click fires staggered leftward chevron accordion kick + stop-bar kinetic stretch");
+        check(minPrevCentroid <= prevRestCx - 1.2f,
+            "Prev click shifts rendered glyph pixel centroid cleanly leftward");
+
+        // 4. Click Next (including rapid double-click interruptibility): rightward kick + right pixel centroid shift
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, lpNext);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpNext);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpNext);
+        float maxNextLead = 0.0f;
+        float maxNextTrail = 0.0f;
+        float maxNextBarShift = 0.0f;
+        float maxNextBarSy = 1.0f;
+        float maxNextCentroid = nextRestCx;
+        PreviewPixels nextPeakTrio{};
+        for (int i = 0; i < 45; ++i) {
+            ov.stepMediaAnimForTest(1.0 / 120.0);
+            if (i == 6) {
+                // Rapid re-click mid-animation to verify velocity-preserving interruptibility + safe bounds
+                SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpNext);
+                SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpNext);
+            }
+            const auto st = ov.currentBarMediaAnim();
+            if (st.buttons[2].kickX > maxNextLead) {
+                maxNextLead = st.buttons[2].kickX;
+                nextPeakTrio = cropRectPixels(ov.lastBarBitmap(), trioRc);
+            }
+            maxNextTrail = (std::max)(maxNextTrail, st.buttons[2].trailKickX);
+            maxNextBarShift = (std::max)(maxNextBarShift, st.buttons[2].barShiftX);
+            maxNextBarSy = (std::max)(maxNextBarSy, st.buttons[2].barScaleY);
+            const float cxNow = glyphCentroidX(cropRectPixels(ov.lastBarBitmap(), nextRc));
+            maxNextCentroid = (std::max)(maxNextCentroid, cxNow);
+            check(std::fabs(st.buttons[2].kickX) <= 2.66f && st.buttons[2].scale >= 0.64f,
+                "Rapid double-click on MediaNext stays cleanly clamped within button slot");
+        }
+        lightFrames.push_back(nextPeakTrio); // Frame 7: Next peak kick
+        std::printf("  Next kick physics: lead=+%.2f trail=+%.2f barShift=+%.2f barSy=%.2f centroidShift=+%.2fpx\n",
+            maxNextLead, maxNextTrail, maxNextBarShift, maxNextBarSy, maxNextCentroid - nextRestCx);
+        check(maxNextLead >= 1.4f && maxNextTrail >= 0.8f && maxNextLead > maxNextTrail + 0.30f &&
+              maxNextBarShift >= 0.70f && maxNextBarSy >= 1.12f,
+            "Next click fires staggered rightward chevron accordion kick + stop-bar kinetic stretch");
+        check(maxNextCentroid >= nextRestCx + 1.2f,
+            "Next click shifts rendered glyph pixel centroid cleanly rightward");
+
+        // 5. Reverse morph Pause -> Play and verify 100% zero-idle settle
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(4, 18));
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpPlay);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpPlay);
+        float minRevTwist = 0.0f;
+        for (int i = 0; i < 140; ++i) {
+            ov.stepMediaAnimForTest(1.0 / 120.0);
+            minRevTwist = (std::min)(minRevTwist, ov.currentBarMediaAnim().playMorphTwistDeg);
+        }
+        const auto afterSettle = ov.currentBarMediaAnim();
+        check(minRevTwist <= -9.0f && std::fabs(afterSettle.playPauseMorph) < 0.02f,
+            "Pause->Play reverse morph twists counter-clockwise and settles cleanly back to Play");
+        check(!ov.isBarMediaAnimating(),
+            "All TopBar media springs & ripples settle to exact 0-idle state (0 wakeups / 0% idle CPU)");
+
+        // 6. Control Center Media Mini Card vector buttons & live equalizer phase
+        const LPARAM lpCc = MAKELPARAM(static_cast<int>(centerX(ccRc)), static_cast<int>(centerY(ccRc)));
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpCc);
+        check(ov.controller().openPopup() == TopBarPopupKind::ControlCenter,
+            "ControlCenter opens cleanly for media mini-card verification");
+        {
+            auto mPlay = ov.controller().metrics();
+            mPlay.mediaPlaying = true;
+            ov.controller().setMetrics(mPlay);
+            const float phase0 = ov.currentPopupMediaAnim().playingWavePhase;
+            for (int i = 0; i < 20; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+            const float phase1 = ov.currentPopupMediaAnim().playingWavePhase;
+            check(phase1 > phase0 + 0.8f,
+                "ControlCenter Media Mini Card advances live 3-bar equalizer wave phase while open & playing");
+        }
+
+        // 7. Dump zoomed 4x contact sheet PNGs for visual inspection (light & dark themes)
+        if (!g_dumpVisualsDir.empty() && !lightFrames.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(g_dumpVisualsDir, ec);
+            auto saveZoomSheet = [&](const std::vector<PreviewPixels>& frames, uint8_t bgR, uint8_t bgG, uint8_t bgB, const std::wstring& filePath) {
+                const uint32_t fw = frames[0].width;
+                const uint32_t fh = frames[0].height;
+                const uint32_t zoom = 4;
+                const uint32_t pad = 12;
+                const uint32_t outW = fw * zoom + pad * 2;
+                const uint32_t outH = static_cast<uint32_t>(frames.size()) * (fh * zoom + pad) + pad;
+                PreviewPixels sheet{};
+                sheet.width = outW;
+                sheet.height = outH;
+                sheet.bgra.resize(static_cast<size_t>(outW) * outH * 4u);
+                for (uint32_t y = 0; y < outH; ++y) {
+                    for (uint32_t x = 0; x < outW; ++x) {
+                        const size_t i = (static_cast<size_t>(y) * outW + x) * 4u;
+                        sheet.bgra[i + 0] = bgB;
+                        sheet.bgra[i + 1] = bgG;
+                        sheet.bgra[i + 2] = bgR;
+                        sheet.bgra[i + 3] = 255;
+                    }
+                }
+                for (size_t idx = 0; idx < frames.size(); ++idx) {
+                    const auto& f = frames[idx];
+                    if (f.width != fw || f.height != fh) continue;
+                    const uint32_t oy = pad + static_cast<uint32_t>(idx) * (fh * zoom + pad);
+                    for (uint32_t y = 0; y < fh; ++y) {
+                        for (uint32_t x = 0; x < fw; ++x) {
+                            const size_t si = (static_cast<size_t>(y) * fw + x) * 4u;
+                            const float a = static_cast<float>(f.bgra[si + 3]) / 255.0f;
+                            const uint8_t outB = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 0] + bgB * (1.0f - a)));
+                            const uint8_t outG = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 1] + bgG * (1.0f - a)));
+                            const uint8_t outR = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 2] + bgR * (1.0f - a)));
+                            for (uint32_t zy = 0; zy < zoom; ++zy) {
+                                for (uint32_t zx = 0; zx < zoom; ++zx) {
+                                    const size_t di = (static_cast<size_t>(oy + y * zoom + zy) * outW + (pad + x * zoom + zx)) * 4u;
+                                    sheet.bgra[di + 0] = outB;
+                                    sheet.bgra[di + 1] = outG;
+                                    sheet.bgra[di + 2] = outR;
+                                    sheet.bgra[di + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+                savePreviewPixelsPng(sheet, filePath);
+            };
+            saveZoomSheet(lightFrames, 152, 204, 218,
+                (std::filesystem::path(g_dumpVisualsDir) / "media_buttons_anim_sheet_light.png").wstring());
+
+            // Also save Control Center screenshot with new animated vector media buttons + 3-bar equalizer
+            ov.renderPopup(true);
+            savePreviewPixelsPng(ov.lastPopupBitmap(),
+                (std::filesystem::path(g_dumpVisualsDir) / "control_center_media_anim.png").wstring());
+        }
+
+        ov.stop();
+    }
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void testAllTopBarAndPopupMicroAnimationsRegression() {
+    std::printf("[Test 21] Full TopBar & Popup micro-animations: sliding pills, Wi-Fi/Sun/Vol/Search/CC/Stage/IME & 0-idle settle\n");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        TopBarOverlay ov;
+        RECT mon{ 0, 0, 1920, 1080 };
+        check(ov.start(mon, 1.5f, {}, true), "Test 21 TopBarOverlay starts cleanly");
+        ov.setTestIsolateExternalActions(true);
+        ov.controller().setWallpaperSampleColor(195, 224, 232);
+        TopBarMetrics m = ov.controller().metrics();
+        m.hasWifi = true;
+        m.wifiConnected = true;
+        m.wifiSignalPercent = 90;
+        m.hasBluetooth = true;
+        m.bluetoothEnabled = true;
+        m.stagingEnabled = true;
+        m.isChineseIme = true;
+        m.volumeMuted = false;
+        m.volumePercent = 65;
+        m.hasBrightness = true;
+        m.brightnessPercent = 70;
+        m.cpuPercent = 25;
+        m.memPercent = 45;
+        m.ssdPercent = 35;
+        ov.controller().setMetrics(m);
+        ov.injectTestForeground(false, L"Antigravity", false);
+        for (int i = 0; i < 60; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        ov.renderBar(false);
+
+        auto findRight = [&](TopBarHitId id) -> RectF {
+            for (const auto& it : ov.controller().rightItems()) {
+                if (it.id == id) return it.rect;
+            }
+            return RectF{};
+        };
+        RectF sysRc{};
+        for (const auto& it : ov.controller().leftItems()) {
+            if (it.id == TopBarHitId::SystemMenu) sysRc = it.rect;
+        }
+        const RectF stageRc = findRight(TopBarHitId::StageDeckToggle);
+        const RectF btRc = findRight(TopBarHitId::BluetoothMenu);
+        const RectF wifiRc = findRight(TopBarHitId::WifiMenu);
+        const RectF sunRc = findRight(TopBarHitId::DisplayMenu);
+        const RectF volRc = findRight(TopBarHitId::VolumeMenu);
+        const RectF searchRc = findRight(TopBarHitId::SearchAction);
+        const RectF ccRc = findRight(TopBarHitId::ControlCenter);
+        const RectF clkRc = findRight(TopBarHitId::ClockCalendar);
+
+        auto cropRect = [](const PreviewPixels& src, const RectF& rc) -> PreviewPixels {
+            PreviewPixels out{};
+            const int x0 = (std::max)(0, static_cast<int>(std::floor(rc.left)));
+            const int y0 = (std::max)(0, static_cast<int>(std::floor(rc.top)));
+            const int x1 = (std::min)(static_cast<int>(src.width), static_cast<int>(std::ceil(rc.right)));
+            const int y1 = (std::min)(static_cast<int>(src.height), static_cast<int>(std::ceil(rc.bottom)));
+            if (x1 <= x0 || y1 <= y0) return out;
+            out.width = static_cast<uint32_t>(x1 - x0);
+            out.height = static_cast<uint32_t>(y1 - y0);
+            out.bgra.resize(static_cast<size_t>(out.width) * out.height * 4u);
+            for (int y = y0; y < y1; ++y) {
+                std::memcpy(
+                    &out.bgra[(static_cast<size_t>(y - y0) * out.width) * 4u],
+                    &src.bgra[(static_cast<size_t>(y) * src.width + static_cast<size_t>(x0)) * 4u],
+                    static_cast<size_t>(out.width) * 4u);
+            }
+            return out;
+        };
+        auto diffPx = [](const PreviewPixels& a, const PreviewPixels& b) -> int {
+            if (a.width != b.width || a.height != b.height) return -1;
+            int n = 0;
+            for (size_t i = 0; i + 3 < a.bgra.size(); i += 4) {
+                const int d0 = std::abs(static_cast<int>(a.bgra[i]) - static_cast<int>(b.bgra[i]));
+                const int d1 = std::abs(static_cast<int>(a.bgra[i + 1]) - static_cast<int>(b.bgra[i + 1]));
+                const int d2 = std::abs(static_cast<int>(a.bgra[i + 2]) - static_cast<int>(b.bgra[i + 2]));
+                const int d3 = std::abs(static_cast<int>(a.bgra[i + 3]) - static_cast<int>(b.bgra[i + 3]));
+                if (d0 + d1 + d2 + d3 >= 36) ++n;
+            }
+            return n;
+        };
+
+        const RectF stripRc{ btRc.left - 6.0f, 0.0f, ccRc.right + 6.0f, ov.controller().barHeightPx() };
+        std::vector<PreviewPixels> iconFrames;
+        iconFrames.push_back(cropRect(ov.lastBarBitmap(), stripRc)); // 0: Rest
+        const PreviewPixels ccRestPx = cropRect(ov.lastBarBitmap(), ccRc);
+        const PreviewPixels sunRestPx = cropRect(ov.lastBarBitmap(), sunRc);
+        const float sunRestAngle = ov.currentChromeAnim().sunAngleDeg;
+
+        // 1. Hover Wi-Fi -> radar signal wave + smooth sliding hover pill to Sun
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(centerX(wifiRc)), static_cast<int>(centerY(wifiRc))));
+        ov.stepMediaAnimForTest(0.10);
+        const auto wifiMid = ov.currentChromeAnim();
+        check(wifiMid.wifiWaveProgress > 0.05f && wifiMid.wifiWaveProgress < 0.85f && wifiMid.hoverPillAlpha > 0.25f,
+            "Hovering Wi-Fi triggers sequential radar signal wave & smooth glass hover pill");
+        iconFrames.push_back(cropRect(ov.lastBarBitmap(), stripRc)); // 1: Wi-Fi wave
+        for (int i = 0; i < 30; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+
+        // Glide from Wi-Fi -> Display Sun: verify sliding pill interpolates between Wi-Fi and Sun + Sun spins
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(centerX(sunRc)), static_cast<int>(centerY(sunRc))));
+        ov.stepMediaAnimForTest(0.032);
+        const auto sunGlide = ov.currentChromeAnim();
+        check(sunGlide.hoverPillRect.left > wifiRc.left + 1.5f && sunGlide.hoverPillRect.left < sunRc.left - 1.5f,
+            "TopBar hover capsule glides smoothly via spring from Wi-Fi to Display Sun");
+        for (int i = 0; i < 12; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        const auto sunSpin = ov.currentChromeAnim();
+        const PreviewPixels sunAnimPx = cropRect(ov.lastBarBitmap(), sunRc);
+        check((sunSpin.sunAngleDeg - sunRestAngle) >= 25.0f && sunSpin.sunRayExpand >= 0.40f && diffPx(sunRestPx, sunAnimPx) >= 25,
+            "Hovering Display Sun rotates sun rays smoothly and breathes radially outward");
+        iconFrames.push_back(cropRect(ov.lastBarBitmap(), stripRc)); // 2: Sun spin + sliding pill
+
+        // 2. Volume wave + Mute horizontal shake
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(centerX(volRc)), static_cast<int>(centerY(volRc))));
+        ov.stepMediaAnimForTest(0.08);
+        check(ov.currentChromeAnim().volumeWaveProgress > 0.05f && ov.currentChromeAnim().volumeWaveProgress < 0.85f,
+            "Hovering unmuted Volume fires staggered sound-wave pulse");
+        {
+            auto mm = ov.controller().metrics();
+            mm.volumeMuted = true;
+            ov.controller().setMetrics(mm);
+            ov.stepMediaAnimForTest(0.032);
+            check(std::fabs(ov.currentChromeAnim().volumeMuteShakeDip) >= 0.65f,
+                "Toggling Mute fires macOS damped horizontal wiggle on Volume icon");
+        }
+
+        // 3. Search inquisitive tilt & bounce
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(centerX(searchRc)), static_cast<int>(centerY(searchRc))));
+        for (int i = 0; i < 12; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        check(ov.currentChromeAnim().searchNudge >= 0.55f,
+            "Hovering Search magnifier tilts and nudges diagonally");
+        iconFrames.push_back(cropRect(ov.lastBarBitmap(), stripRc)); // 3: Search nudge
+
+        // 4. Control Center dual knobs sliding opposite ways (pixel-verified!)
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(centerX(ccRc)), static_cast<int>(centerY(ccRc))));
+        for (int i = 0; i < 20; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        const auto ccAnim = ov.currentChromeAnim();
+        const PreviewPixels ccHoverPx = cropRect(ov.lastBarBitmap(), ccRc);
+        check(ccAnim.controlKnobMix >= 0.85f && diffPx(ccRestPx, ccHoverPx) >= 30,
+            "Hovering Control Center slides dual toggle knobs smoothly in opposite directions");
+        iconFrames.push_back(cropRect(ov.lastBarBitmap(), stripRc)); // 4: Control Center knobs slid
+
+        // 5. Stage Manager morph + IME flip-pop + universal press squash & ripple on Apple Logo
+        {
+            auto mm = ov.controller().metrics();
+            mm.stagingEnabled = false;
+            mm.isChineseIme = false;
+            ov.controller().setMetrics(mm);
+            ov.stepMediaAnimForTest(0.035);
+            const auto st = ov.currentChromeAnim();
+            check(st.stageActiveMorph > 0.10f && st.stageActiveMorph < 0.90f && st.imeFlipScaleX < 0.92f,
+                "Stage Manager smoothly morphs center fill and IME triggers crisp flip-pop on language switch");
+        }
+        const LPARAM lpSys = MAKELPARAM(static_cast<int>(centerX(sysRc)), static_cast<int>(centerY(sysRc)));
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, lpSys);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpSys);
+        ov.stepMediaAnimForTest(0.025);
+        const auto sysDown = ov.currentChromeAnim();
+        check(sysDown.pressedItemScale < 0.92f && sysDown.rippleAlpha > 0.35f,
+            "Clicking SystemMenu (Apple logo) squashes icon and fires translucent glass tap ripple");
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpSys);
+
+        // 6. Dropdown Menu sliding Apple Blue focus pill (SystemMenu is open now!)
+        const auto& sysLay = ov.controller().popupLayout();
+        check(ov.controller().openPopup() == TopBarPopupKind::SystemMenu && sysLay.rows.size() >= 3,
+            "SystemMenu is open with rows for sliding focus pill test");
+        if (sysLay.rows.size() >= 3) {
+            const int pad = 33;
+            auto toPopLp = [&](const RectF& scrRc) -> LPARAM {
+                const int cx = static_cast<int>(centerX(scrRc) - sysLay.bounds.left) + pad;
+                const int cy = static_cast<int>(centerY(scrRc) - sysLay.bounds.top) + pad;
+                return MAKELPARAM(cx, cy);
+            };
+            SendMessageW(ov.popupHwnd(), WM_MOUSEMOVE, 0, toPopLp(sysLay.rows[0].rect));
+            for (int i = 0; i < 15; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+            const float yRow0 = sysLay.rows[0].rect.top;
+            const float yRow2 = sysLay.rows[2].rect.top;
+            SendMessageW(ov.popupHwnd(), WM_MOUSEMOVE, 0, toPopLp(sysLay.rows[2].rect));
+            ov.stepMediaAnimForTest(0.028);
+            const auto popMid = ov.currentPopupUiAnim();
+            check(popMid.slidingRowRect.top > yRow0 + 2.0f && popMid.slidingRowRect.top < yRow2 - 2.0f,
+                "Dropdown menu Apple Blue focus pill glides smoothly between rows via spring");
+        }
+
+        // 7. Control Center Bento toggle badge pop & smooth slider spring
+        const LPARAM lpCc = MAKELPARAM(static_cast<int>(centerX(ccRc)), static_cast<int>(centerY(ccRc)));
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpCc);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpCc);
+        check(ov.controller().openPopup() == TopBarPopupKind::ControlCenter,
+            "ControlCenter opens for Bento badge bounce & slider spring verification");
+        if (!ov.controller().popupLayout().rows.empty()) {
+            const auto& ccLay = ov.controller().popupLayout();
+            const int pad = 33;
+            const RectF r2 = ccLay.rows[2].rect; // Stage tile
+            const LPARAM lpRow2 = MAKELPARAM(
+                static_cast<int>(centerX(r2) - ccLay.bounds.left) + pad,
+                static_cast<int>(centerY(r2) - ccLay.bounds.top) + pad);
+            SendMessageW(ov.popupHwnd(), WM_MOUSEMOVE, 0, lpRow2);
+            SendMessageW(ov.popupHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpRow2);
+            ov.stepMediaAnimForTest(0.025);
+            const auto ccPop = ov.currentPopupUiAnim();
+            check(ccPop.pressedRowScale < 0.99f && ccPop.bouncedBadgeRow == 2,
+                "Clicking Control Center Bento tile triggers tactile press squash & circular badge spring pop");
+            SendMessageW(ov.popupHwnd(), WM_LBUTTONUP, 0, lpRow2);
+        }
+
+        // 8. Calendar 2D sliding hover squircle
+        const LPARAM lpClk = MAKELPARAM(static_cast<int>(centerX(clkRc)), static_cast<int>(centerY(clkRc)));
+        SendMessageW(ov.barHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpClk);
+        SendMessageW(ov.barHwnd(), WM_LBUTTONUP, 0, lpClk);
+        if (ov.controller().openPopup() == TopBarPopupKind::Calendar && ov.controller().popupLayout().calendarCells.size() > 16) {
+            const auto& calLay = ov.controller().popupLayout();
+            int cA = -1, cB = -1;
+            for (size_t i = 0; i < calLay.calendarCells.size(); ++i) {
+                if (calLay.calendarCells[i].day > 0 && !calLay.calendarCells[i].isToday) {
+                    if (cA < 0) cA = static_cast<int>(i);
+                    else if (static_cast<int>(i) >= cA + 9) { cB = static_cast<int>(i); break; }
+                }
+            }
+            if (cA >= 0 && cB >= 0) {
+                const int pad = 33;
+                auto lpCell = [&](int idx) -> LPARAM {
+                    const RectF& rc = calLay.calendarCells[static_cast<size_t>(idx)].rect;
+                    return MAKELPARAM(static_cast<int>(centerX(rc) - calLay.bounds.left) + pad,
+                                      static_cast<int>(centerY(rc) - calLay.bounds.top) + pad);
+                };
+                SendMessageW(ov.popupHwnd(), WM_MOUSEMOVE, 0, lpCell(cA));
+                for (int i = 0; i < 15; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+                SendMessageW(ov.popupHwnd(), WM_MOUSEMOVE, 0, lpCell(cB));
+                ov.stepMediaAnimForTest(0.032);
+                const auto calA = ov.currentPopupUiAnim();
+                const float yA = calLay.calendarCells[static_cast<size_t>(cA)].rect.top;
+                const float yB = calLay.calendarCells[static_cast<size_t>(cB)].rect.top;
+                check(calA.slidingCalRect.top > yA + 1.0f && calA.slidingCalRect.top < yB - 1.0f,
+                    "Calendar 2D hover squircle glides smoothly between date cells via spring");
+            }
+        }
+
+        // 9. Close popup, leave bar, verify exact 0-idle settle across ALL TopBar animations
+        ov.injectTestEscape();
+        SendMessageW(ov.barHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(4, 18));
+        for (int i = 0; i < 140; ++i) ov.stepMediaAnimForTest(1.0 / 60.0);
+        check(!ov.isBarAnyAnimating(),
+            "All TopBar chrome, icon & media springs settle to exact 0-idle state (0% idle CPU)");
+
+        // 10. Dump 4x zoomed visual inspection contact sheet for all animated TopBar icons
+        if (!g_dumpVisualsDir.empty() && !iconFrames.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(g_dumpVisualsDir, ec);
+            const uint32_t fw = iconFrames[0].width;
+            const uint32_t fh = iconFrames[0].height;
+            const uint32_t zoom = 3;
+            const uint32_t pad = 10;
+            const uint32_t outW = fw * zoom + pad * 2;
+            const uint32_t outH = static_cast<uint32_t>(iconFrames.size()) * (fh * zoom + pad) + pad;
+            PreviewPixels sheet{};
+            sheet.width = outW;
+            sheet.height = outH;
+            sheet.bgra.resize(static_cast<size_t>(outW) * outH * 4u);
+            const uint8_t bgR = 152, bgG = 204, bgB = 218;
+            for (size_t i = 0; i < sheet.bgra.size(); i += 4) {
+                sheet.bgra[i + 0] = bgB;
+                sheet.bgra[i + 1] = bgG;
+                sheet.bgra[i + 2] = bgR;
+                sheet.bgra[i + 3] = 255;
+            }
+            for (size_t idx = 0; idx < iconFrames.size(); ++idx) {
+                const auto& f = iconFrames[idx];
+                if (f.width != fw || f.height != fh) continue;
+                const uint32_t oy = pad + static_cast<uint32_t>(idx) * (fh * zoom + pad);
+                for (uint32_t y = 0; y < fh; ++y) {
+                    for (uint32_t x = 0; x < fw; ++x) {
+                        const size_t si = (static_cast<size_t>(y) * fw + x) * 4u;
+                        const float a = static_cast<float>(f.bgra[si + 3]) / 255.0f;
+                        const uint8_t ob = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 0] + bgB * (1.0f - a)));
+                        const uint8_t og = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 1] + bgG * (1.0f - a)));
+                        const uint8_t orr = static_cast<uint8_t>((std::min)(255.0f, f.bgra[si + 2] + bgR * (1.0f - a)));
+                        for (uint32_t zy = 0; zy < zoom; ++zy) {
+                            for (uint32_t zx = 0; zx < zoom; ++zx) {
+                                const size_t di = (static_cast<size_t>(oy + y * zoom + zy) * outW + (pad + x * zoom + zx)) * 4u;
+                                sheet.bgra[di + 0] = ob;
+                                sheet.bgra[di + 1] = og;
+                                sheet.bgra[di + 2] = orr;
+                                sheet.bgra[di + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            savePreviewPixelsPng(sheet,
+                (std::filesystem::path(g_dumpVisualsDir) / "all_icons_anim_sheet_light.png").wstring());
+        }
+
+        ov.stop();
+    }
+    if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1729,6 +2953,12 @@ int main(int argc, char** argv) {
     testRightDockTransparentPillPinnedShortcutsAndFullscreenHide();
     testResourceLeakAndSharedGpuRegression();
     testRealTimeWgcLiveBackdropAndOpenCloseLeakRegression();
+    testDesktopDrawerDragReorderAndPersistence();
+    testDynamicWallpaperContrastAndHysteresis();
+    testAsyncPrintWindowScrollLatencyAndZeroLeak();
+    testPopupOutsideWatchStabilityAndFrostedGlassContrast();
+    testMediaButtonAnimationsMorphKickAndZeroIdleRegression();
+    testAllTopBarAndPopupMicroAnimationsRegression();
     std::printf("=== SUMMARY: PASS=%d FAIL=%d ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

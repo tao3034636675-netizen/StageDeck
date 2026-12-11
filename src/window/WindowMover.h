@@ -93,11 +93,20 @@ private:
     MoveStatus hideSingle(HWND hwnd, uint32_t expectedPid, const WindowFlags& flags, std::string* outReason);
     MoveStatus rollback(HWND hwnd, const WindowJournalEntry& entry, MoveStatus why, std::string* outReason);
     void maybeTriggerCrash(CrashInjectionPoint pt);
+    bool isKnownLayeredRefused(HWND hwnd, uint32_t pid, uint64_t createTime) const noexcept;
+    bool isKnownLayeredPaintVerified(HWND hwnd, uint32_t pid, uint64_t createTime) const noexcept;
+
+    struct LayeredRefusalKey {
+        uint32_t pid = 0;
+        uint64_t processCreateTime = 0;
+    };
 
     WindowMoverConfig config_{};
     std::unique_ptr<JournalStore> journal_;
     std::unordered_map<HWND, WindowJournalEntry> hidden_;
     std::unordered_map<HWND, std::vector<HWND>> ownedHiddenWith_;
+    std::unordered_map<HWND, LayeredRefusalKey> layeredRefused_;
+    std::unordered_map<HWND, LayeredRefusalKey> layeredPaintVerified_;
     size_t dryRunPlanned_ = 0;
     CrashInjectionPoint crashPoint_ = CrashInjectionPoint::None;
     CrashCallback crashCallback_;

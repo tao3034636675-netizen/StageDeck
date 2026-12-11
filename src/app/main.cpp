@@ -134,6 +134,10 @@ bool parseOptions(int argc, wchar_t** argv, AppOptions& opts, std::wstring& erro
         } else if (a == L"--ready-event") {
             if (!needValue()) return false;
             opts.readyEventName = v;
+        } else if (a == L"--wait-pid") {
+            if (!needValue()) return false;
+            if (!parseUint(v, num) || num == 0 || num > 0xFFFFFFFFull) return bad();
+            opts.waitForExitPid = static_cast<DWORD>(num);
 #ifdef STAGEDECK_TEST_HOOKS
         } else if (a == L"--hide-all-allowed") {
             opts.hideAllAllowedTestMode = true;

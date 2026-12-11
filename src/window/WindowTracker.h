@@ -78,6 +78,10 @@ public:
     // Privacy-safe string: "hwnd=0x... pid=... proc=... class=... flags=[...]" (NEVER includes title).
     static std::string describeSafe(const WindowItem& item);
     static bool isProcessElevated(DWORD pid);
+    static bool isCurrentProcessElevated() noexcept;
+    static bool isPrivilegeBlocked(
+        bool targetElevated, DWORD targetIntegrityRid,
+        bool selfElevated, DWORD selfIntegrityRid) noexcept;
 
     std::vector<WindowItem> snapshotWindows() const;
     size_t trackedCount() const noexcept { return tracked_.size(); }

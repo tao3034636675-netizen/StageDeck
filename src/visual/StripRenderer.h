@@ -56,8 +56,13 @@ public:
     StripRenderer& operator=(const StripRenderer&) = delete;
 
     bool initialize(HWND overlay);
+    void shutdown();
+    bool reinitialize(HWND overlay);
+    bool isDeviceLost() const noexcept;
     ID3D11Device* device() const;
     bool resize(uint32_t width, uint32_t height);
+    void suspendGpu() noexcept;
+    bool resumeGpu();
     bool draw(std::span<const DrawCard> cards, float dpiScale,
         const layout::LayoutTokens& tokens, PreviewPixels* screenshot = nullptr,
         uint32_t syncInterval = 1);

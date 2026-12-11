@@ -1,4 +1,13 @@
 #include "window/SafeCalls.h"
+#include "window/WindowTracker.h"
+
+#include <objbase.h>
+#include <oleauto.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shldisp.h>
+#include <exdisp.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -541,6 +550,159 @@ IdentityCheck checkIdentity(const WindowJournalEntry& e, std::string* outReason)
         if (e.className != cls) return say("class name mismatch", IdentityCheck::Gone);
     }
     return IdentityCheck::Same;
+}
+
+namespace {
+
+bool looksLikeSpecialShellTarget(const std::wstring& target) {
+    if (target.size() >= 2 && target[0] == L':' && target[1] == L':') return true;
+    if (target.find(L"://") != std::wstring::npos) return true;
+    const size_t colon = target.find(L':');
+    if (colon != std::wstring::npos && colon >= 2) {
+        bool allScheme = true;
+        for (size_t i = 0; i < colon; ++i) {
+            const wchar_t ch = target[i];
+            const bool ok = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+                            (ch >= L'0' && ch <= L'9') || ch == L'+' || ch == L'-' || ch == L'.';
+            if (!ok) {
+                allScheme = false;
+                break;
+            }
+        }
+        if (allScheme) return true;
+    }
+    return false;
+}
+
+bool tryShellExecuteViaExplorer(const std::wstring& file,
+                                const std::wstring& args,
+                                const std::wstring& dir,
+                                const wchar_t* verb,
+                                int showCmd) {
+    using Microsoft::WRL::ComPtr;
+
+    const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+    struct ComUninitGuard {
+        bool active = false;
+        ~ComUninitGuard() {
+            if (active) CoUninitialize();
+        }
+    } comGuard{ SUCCEEDED(hrCom) };
+
+    ComPtr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&shellWindows))) ||
+        !shellWindows) {
+        return false;
+    }
+
+    VARIANT vtLoc{};
+    VariantInit(&vtLoc);
+    VARIANT vtEmpty{};
+    VariantInit(&vtEmpty);
+    long hwndDesktop = 0;
+    ComPtr<IDispatch> dispDesktop;
+    if (FAILED(shellWindows->FindWindowSW(&vtLoc, &vtEmpty, SWC_DESKTOP, &hwndDesktop, SWFO_NEEDDISPATCH,
+                                          &dispDesktop)) ||
+        !dispDesktop) {
+        return false;
+    }
+
+    ComPtr<IServiceProvider> sp;
+    if (FAILED(dispDesktop.As(&sp)) || !sp) return false;
+
+    ComPtr<IShellBrowser> browser;
+    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) || !browser) return false;
+
+    ComPtr<IShellView> view;
+    if (FAILED(browser->QueryActiveShellView(&view)) || !view) return false;
+
+    ComPtr<IDispatch> dispView;
+    if (FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&dispView))) || !dispView) return false;
+
+    ComPtr<IShellFolderViewDual> folderView;
+    if (FAILED(dispView.As(&folderView)) || !folderView) return false;
+
+    ComPtr<IDispatch> dispApp;
+    if (FAILED(folderView->get_Application(&dispApp)) || !dispApp) return false;
+
+    ComPtr<IShellDispatch2> shellDispatch;
+    if (FAILED(dispApp.As(&shellDispatch)) || !shellDispatch) return false;
+
+    struct BstrGuard {
+        BSTR b = nullptr;
+        ~BstrGuard() {
+            if (b) SysFreeString(b);
+        }
+    };
+    struct VariantGuard {
+        VARIANT v{};
+        VariantGuard() { VariantInit(&v); }
+        ~VariantGuard() { VariantClear(&v); }
+        bool setBstr(const std::wstring& s) {
+            BSTR b = SysAllocString(s.c_str());
+            if (!b) return false;
+            v.vt = VT_BSTR;
+            v.bstrVal = b;
+            return true;
+        }
+    };
+
+    BstrGuard bstrFile{ SysAllocString(file.c_str()) };
+    if (!bstrFile.b) return false;
+
+    VariantGuard vtArgs;
+    if (!args.empty() && !vtArgs.setBstr(args)) return false;
+
+    VariantGuard vtDir;
+    if (!dir.empty() && !vtDir.setBstr(dir)) return false;
+
+    VariantGuard vtVerb;
+    if (verb && *verb && !vtVerb.setBstr(verb)) return false;
+
+    VariantGuard vtShow;
+    vtShow.v.vt = VT_I4;
+    vtShow.v.lVal = showCmd;
+
+    AllowSetForegroundWindow(ASFW_ANY);
+    const HRESULT hrExec = shellDispatch->ShellExecute(bstrFile.b, vtArgs.v, vtDir.v, vtVerb.v, vtShow.v);
+    return SUCCEEDED(hrExec);
+}
+
+} // namespace
+
+bool shellExecuteDeElevated(const std::wstring& file,
+                            const std::wstring& args,
+                            const std::wstring& dir,
+                            const wchar_t* verb,
+                            int showCmd) {
+    if (file.empty()) return false;
+
+    // Guard concrete disk paths so stale shortcuts return false cleanly instead of popping an Explorer error dialog.
+    if (!looksLikeSpecialShellTarget(file) &&
+        (file.find(L'\\') != std::wstring::npos || file.find(L'/') != std::wstring::npos)) {
+        if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return false;
+        }
+    }
+
+    if (WindowTracker::isCurrentProcessElevated()) {
+        if (tryShellExecuteViaExplorer(file, args, dir, verb, showCmd)) {
+            return true;
+        }
+    }
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = (verb && *verb) ? verb : nullptr;
+    sei.lpFile = file.c_str();
+    sei.lpParameters = args.empty() ? nullptr : args.c_str();
+    sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+    sei.nShow = showCmd;
+    return ShellExecuteExW(&sei) != FALSE;
 }
 
 } // namespace stagedeck::win::safe

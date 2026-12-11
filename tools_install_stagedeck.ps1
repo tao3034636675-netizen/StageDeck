@@ -13,18 +13,14 @@ $cfgPath = Join-Path $cfgDir 'settings.json'
 function Stop-StageDeckSafely([string]$ExePath) {
     $running = @(Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue)
     if ($running.Count -eq 0) { return }
-    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-        throw 'StageDeck 正在运行，但找不到救援程序，已中止操作。请先退出 StageDeck 并确认窗口恢复后再重试。'
+    if ($ExePath -and (Test-Path $ExePath)) {
+        $rescueProc = Start-Process -FilePath $ExePath -ArgumentList '--rescue' -Wait -PassThru
+        if ($rescueProc.ExitCode -eq 21) {
+            Write-Host '救援未能恢复全部窗口，已中止操作以避免窗口永久隐藏。请先排查并恢复窗口后再重试。'
+            exit 21
+        }
+        Start-Sleep -Milliseconds 300
     }
-    $rescueProc = Start-Process -FilePath $ExePath -ArgumentList '--rescue' -PassThru -WindowStyle Hidden
-    if (-not $rescueProc.WaitForExit(30000)) {
-        # Leave the main process, watchdog and rescue process alive so recovery can continue.
-        throw 'StageDeck 救援等待超时，已中止操作并保留运行中的进程。请确认窗口恢复后再重试。'
-    }
-    if ($rescueProc.ExitCode -notin @(0, 20)) {
-        throw "StageDeck 救援未成功（退出码 $($rescueProc.ExitCode)），已中止操作。请先恢复窗口后再重试。"
-    }
-    Start-Sleep -Milliseconds 300
     Get-Process StageDeck, StageDeckWatchdog -ErrorAction SilentlyContinue | ForEach-Object {
         try { $_.CloseMainWindow() | Out-Null } catch {}
     }

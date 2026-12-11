@@ -10,6 +10,19 @@ bool pointInRect(const RectF& r, float x, float y) noexcept {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 
+template <typename T>
+void moveElement(std::vector<T>& v, int fromIdx, int toIdx) {
+    if (fromIdx == toIdx || fromIdx < 0 || toIdx < 0 ||
+        fromIdx >= static_cast<int>(v.size()) || toIdx >= static_cast<int>(v.size())) {
+        return;
+    }
+    if (fromIdx < toIdx) {
+        std::rotate(v.begin() + fromIdx, v.begin() + fromIdx + 1, v.begin() + toIdx + 1);
+    } else {
+        std::rotate(v.begin() + toIdx, v.begin() + fromIdx, v.begin() + fromIdx + 1);
+    }
+}
+
 } // namespace
 
 void DesktopDrawerController::setConfig(
@@ -52,8 +65,17 @@ void DesktopDrawerController::setItems(std::vector<DesktopDrawerItem> items) {
         }
     }
     items_ = std::move(items);
+    dragActive_ = false;
+    dragFromIndex_ = -1;
+    dragTargetIndex_ = -1;
+    settlingTileIndex_ = -1;
+    pressedTileIndex_ = -1;
+    dragLiftAnim_.snap(0.0f);
+    pressAnim_.snap(0.0f);
     hoveredTileIndex_ = -1;
     hoverAnims_.assign(items_.size(), AnimatedScalar{ 0.0f });
+    tilePosX_.assign(items_.size(), AnimatedScalar{ 0.0f });
+    tilePosY_.assign(items_.size(), AnimatedScalar{ 0.0f });
     if (!prevHoveredId.empty()) {
         for (size_t i = 0; i < items_.size(); ++i) {
             if (items_[i].id == prevHoveredId) {
@@ -64,6 +86,7 @@ void DesktopDrawerController::setItems(std::vector<DesktopDrawerItem> items) {
         }
     }
     rebuildGeometry();
+    snapAllTilePositionsToHome();
 }
 
 void DesktopDrawerController::onStageEmptyChanged(bool emptyDesktopNoForegroundPopup, double nowMs) {
@@ -94,6 +117,16 @@ void DesktopDrawerController::onStageEmptyChanged(bool emptyDesktopNoForegroundP
     } else {
         stageEmptyActive_ = false;
         dismissedInCurrentEmpty_ = false;
+        if (dragActive_ || settlingTileIndex_ >= 0 || pressedTileIndex_ >= 0) {
+            dragActive_ = false;
+            dragFromIndex_ = -1;
+            dragTargetIndex_ = -1;
+            settlingTileIndex_ = -1;
+            pressedTileIndex_ = -1;
+            dragLiftAnim_.snap(0.0f);
+            pressAnim_.snap(0.0f);
+            snapAllTilePositionsToHome();
+        }
         startClose(nowMs);
         pillAnim_.animateTo(0.0f, nowMs, motion::MotionSpec{ 120.0f, { 0.40f, 0.0f, 0.20f, 1.0f }, false, 1.0f }, cfg_.speedMultiplier);
     }
@@ -102,6 +135,16 @@ void DesktopDrawerController::onStageEmptyChanged(bool emptyDesktopNoForegroundP
 void DesktopDrawerController::dismissManually(double nowMs) {
     if (state_ == DrawerAnimState::Hidden && dismissedInCurrentEmpty_) return;
     dismissedInCurrentEmpty_ = true;
+    if (dragActive_ || settlingTileIndex_ >= 0 || pressedTileIndex_ >= 0) {
+        dragActive_ = false;
+        dragFromIndex_ = -1;
+        dragTargetIndex_ = -1;
+        settlingTileIndex_ = -1;
+        pressedTileIndex_ = -1;
+        dragLiftAnim_.snap(0.0f);
+        pressAnim_.snap(0.0f);
+        snapAllTilePositionsToHome();
+    }
     hoveredTileIndex_ = -1;
     hoveredButton_ = DrawerButtonHit::None;
     cursorInside_ = false;
@@ -121,6 +164,14 @@ void DesktopDrawerController::setFullscreenHidden(bool hidden, double nowMs) {
         meniscusSpring_.snap(0.0f);
         reducedFadeAnim_.snap(0.0f);
         pillAnim_.snap(0.0f);
+        dragActive_ = false;
+        dragFromIndex_ = -1;
+        dragTargetIndex_ = -1;
+        settlingTileIndex_ = -1;
+        pressedTileIndex_ = -1;
+        dragLiftAnim_.snap(0.0f);
+        pressAnim_.snap(0.0f);
+        snapAllTilePositionsToHome();
         hoveredTileIndex_ = -1;
         hoveredButton_ = DrawerButtonHit::None;
     } else if (stageEmptyActive_ && cfg_.autoShowOnEmptyStage) {
@@ -200,9 +251,52 @@ bool DesktopDrawerController::tick(double nowMs) {
     changed = pillAnim_.advance(nowMs) || changed;
     changed = scrollAnim_.advance(nowMs) || changed;
     changed = cursorGlintAnim_.advance(nowMs) || changed;
+    changed = pressAnim_.advance(nowMs) || changed;
+    changed = dragLiftAnim_.advance(nowMs) || changed;
 
     for (auto& ha : hoverAnims_) {
         changed = ha.advance(nowMs) || changed;
+    }
+    for (auto& tx : tilePosX_) {
+        changed = tx.advance(nowMs) || changed;
+    }
+    for (auto& ty : tilePosY_) {
+        changed = ty.advance(nowMs) || changed;
+    }
+
+    // Smooth edge auto-scroll when dragging a tile near the top/bottom viewport edge of a scrollable grid.
+    if (dragActive_ && maxScrollPx_ > 1.0f && dtSec > 0.0) {
+        const float edgeBand = 28.0f * dpiScale_;
+        float scrollVel = 0.0f;
+        if (dragCursorY_ < gridViewportLocal_.top + edgeBand && scrollTargetPx_ > 0.0f) {
+            const float factor = std::clamp((gridViewportLocal_.top + edgeBand - dragCursorY_) / edgeBand, 0.15f, 1.5f);
+            scrollVel = -320.0f * dpiScale_ * factor;
+        } else if (dragCursorY_ > gridViewportLocal_.bottom - edgeBand && scrollTargetPx_ < maxScrollPx_) {
+            const float factor = std::clamp((dragCursorY_ - (gridViewportLocal_.bottom - edgeBand)) / edgeBand, 0.15f, 1.5f);
+            scrollVel = 320.0f * dpiScale_ * factor;
+        }
+        if (scrollVel != 0.0f) {
+            const float nextScroll = std::clamp(
+                scrollTargetPx_ + scrollVel * static_cast<float>(std::min(dtSec, 0.05)),
+                0.0f, maxScrollPx_);
+            if (std::fabs(nextScroll - scrollTargetPx_) > 0.05f) {
+                scrollTargetPx_ = nextScroll;
+                scrollAnim_.snap(scrollTargetPx_);
+                recomputeDragTarget(nowMs);
+                changed = true;
+            }
+        }
+    }
+
+    if (!dragActive_ && settlingTileIndex_ >= 0) {
+        const bool xAct = (settlingTileIndex_ < static_cast<int>(tilePosX_.size())) &&
+            tilePosX_[static_cast<size_t>(settlingTileIndex_)].isActive();
+        const bool yAct = (settlingTileIndex_ < static_cast<int>(tilePosY_.size())) &&
+            tilePosY_[static_cast<size_t>(settlingTileIndex_)].isActive();
+        if (!dragLiftAnim_.isActive() && !xAct && !yAct) {
+            settlingTileIndex_ = -1;
+            changed = true;
+        }
     }
 
     const bool bodyStillActive = cfg_.reducedMotion
@@ -220,11 +314,32 @@ bool DesktopDrawerController::tick(double nowMs) {
     return changed;
 }
 
+bool DesktopDrawerController::isTileMotionActive() const noexcept {
+    if (pressAnim_.isActive() || dragLiftAnim_.isActive() || settlingTileIndex_ >= 0) {
+        return true;
+    }
+    for (const auto& tx : tilePosX_) {
+        if (tx.isActive()) return true;
+    }
+    for (const auto& ty : tilePosY_) {
+        if (ty.isActive()) return true;
+    }
+    if (dragActive_ && maxScrollPx_ > 1.0f) {
+        const float edgeBand = 28.0f * dpiScale_;
+        if ((dragCursorY_ < gridViewportLocal_.top + edgeBand && scrollTargetPx_ > 0.0f) ||
+            (dragCursorY_ > gridViewportLocal_.bottom - edgeBand && scrollTargetPx_ < maxScrollPx_)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool DesktopDrawerController::isAnimating() const noexcept {
     const bool bodyActive = cfg_.reducedMotion
         ? reducedFadeAnim_.isActive()
         : (openSpring_.active || meniscusSpring_.active);
-    if (bodyActive || pillAnim_.isActive() || scrollAnim_.isActive() || cursorGlintAnim_.isActive()) {
+    if (bodyActive || pillAnim_.isActive() || scrollAnim_.isActive() || cursorGlintAnim_.isActive() ||
+        isTileMotionActive()) {
         return true;
     }
     for (const auto& ha : hoverAnims_) {
@@ -321,7 +436,7 @@ void DesktopDrawerController::rebuildGeometry() {
         rowCenterY + titleH * 0.5f,
     };
 
-    const float badgeW = 50.0f * d;
+    const float badgeW = 58.0f * d;
     const float badgeH = 22.0f * d;
     const float badgeL = buttons_.titleRect.right + 8.0f * d;
     buttons_.badgeRect = RectF{
@@ -347,6 +462,225 @@ void DesktopDrawerController::rebuildGeometry() {
     const float pillL = std::round(waLeft + (waW - pillW) * 0.5f);
     const float pillB = std::round(waBottom - 10.0f * d);
     pillRectScreen_ = RectF{ pillL, pillB - pillH, pillL + pillW, pillB };
+
+    if (!dragActive_ && settlingTileIndex_ < 0) {
+        snapAllTilePositionsToHome();
+    }
+}
+
+std::pair<float, float> DesktopDrawerController::slotContentPos(int slotIdx) const noexcept {
+    const float d = dpiScale_;
+    const float pitchX = (cfg_.tileWidthDip + cfg_.tileGapX) * d;
+    const float pitchY = (cfg_.tileHeightDip + cfg_.tileGapY) * d;
+    const int cols = std::max(1, columns_);
+    const int safeIdx = std::max(0, slotIdx);
+    const int col = safeIdx % cols;
+    const int row = safeIdx / cols;
+    return { static_cast<float>(col) * pitchX, static_cast<float>(row) * pitchY };
+}
+
+int DesktopDrawerController::visualSlotForItem(int itemIdx, int dragFromIdx, int dragTargetIdx) noexcept {
+    if (dragFromIdx < 0 || dragTargetIdx < 0 || dragFromIdx == dragTargetIdx || itemIdx == dragFromIdx) {
+        return itemIdx;
+    }
+    if (dragTargetIdx > dragFromIdx) {
+        if (itemIdx > dragFromIdx && itemIdx <= dragTargetIdx) return itemIdx - 1;
+    } else {
+        if (itemIdx >= dragTargetIdx && itemIdx < dragFromIdx) return itemIdx + 1;
+    }
+    return itemIdx;
+}
+
+void DesktopDrawerController::snapAllTilePositionsToHome() {
+    if (tilePosX_.size() != items_.size()) tilePosX_.assign(items_.size(), AnimatedScalar{ 0.0f });
+    if (tilePosY_.size() != items_.size()) tilePosY_.assign(items_.size(), AnimatedScalar{ 0.0f });
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        const auto [x, y] = slotContentPos(i);
+        tilePosX_[static_cast<size_t>(i)].snap(x);
+        tilePosY_[static_cast<size_t>(i)].snap(y);
+    }
+}
+
+RectF DesktopDrawerController::computeDraggedTileRectLocal() const noexcept {
+    const float d = dpiScale_;
+    const float tileW = cfg_.tileWidthDip * d;
+    const float tileH = cfg_.tileHeightDip * d;
+    const float padClamp = 6.0f * d;
+    const float maxL = std::max(padClamp, cardRectScreen_.width() - tileW - padClamp);
+    const float minT = std::max(padClamp, gridViewportLocal_.top - 10.0f * d);
+    const float maxT = std::max(minT, cardRectScreen_.height() - tileH - padClamp);
+    const float left = std::clamp(dragCursorX_ - dragGrabOffsetX_, padClamp, maxL);
+    const float top = std::clamp(dragCursorY_ - dragGrabOffsetY_, minT, maxT);
+    return RectF{ left, top, left + tileW, top + tileH };
+}
+
+void DesktopDrawerController::animateTilesToVisualSlots(double nowMs) {
+    const motion::MotionSpec reflowSpec{ 185.0f, { 0.22f, 1.0f, 0.36f, 1.0f }, false, 1.0f };
+    const int n = static_cast<int>(items_.size());
+    if (tilePosX_.size() != items_.size() || tilePosY_.size() != items_.size()) {
+        snapAllTilePositionsToHome();
+    }
+    for (int i = 0; i < n; ++i) {
+        if (dragActive_ && i == dragFromIndex_) continue;
+        const int slot = dragActive_ ? visualSlotForItem(i, dragFromIndex_, dragTargetIndex_) : i;
+        const auto [tx, ty] = slotContentPos(slot);
+        auto& ax = tilePosX_[static_cast<size_t>(i)];
+        auto& ay = tilePosY_[static_cast<size_t>(i)];
+        if (cfg_.reducedMotion) {
+            ax.snap(tx);
+            ay.snap(ty);
+        } else {
+            if (std::fabs(ax.target() - tx) > 0.25f || (!ax.isActive() && std::fabs(ax.value() - tx) > 0.25f)) {
+                ax.animateTo(tx, nowMs, reflowSpec, cfg_.speedMultiplier, -1.0f, true);
+            }
+            if (std::fabs(ay.target() - ty) > 0.25f || (!ay.isActive() && std::fabs(ay.value() - ty) > 0.25f)) {
+                ay.animateTo(ty, nowMs, reflowSpec, cfg_.speedMultiplier, -1.0f, true);
+            }
+        }
+    }
+}
+
+void DesktopDrawerController::recomputeDragTarget(double nowMs) {
+    if (!dragActive_ || items_.empty() || columns_ <= 0) return;
+    const float d = dpiScale_;
+    const float pitchX = std::max(1.0f, (cfg_.tileWidthDip + cfg_.tileGapX) * d);
+    const float pitchY = std::max(1.0f, (cfg_.tileHeightDip + cfg_.tileGapY) * d);
+    const RectF dragRc = computeDraggedTileRectLocal();
+    const float cx = (dragRc.left + dragRc.right) * 0.5f - gridViewportLocal_.left;
+    const float cy = (dragRc.top + dragRc.bottom) * 0.5f - gridViewportLocal_.top + scrollAnim_.value();
+
+    const int col = std::clamp(static_cast<int>(std::floor(cx / pitchX)), 0, columns_ - 1);
+    const int row = std::clamp(static_cast<int>(std::floor(cy / pitchY)), 0, std::max(0, totalRows_ - 1));
+    const int nextTarget = std::clamp(row * columns_ + col, 0, static_cast<int>(items_.size()) - 1);
+    if (nextTarget != dragTargetIndex_) {
+        dragTargetIndex_ = nextTarget;
+        animateTilesToVisualSlots(nowMs);
+    }
+}
+
+int DesktopDrawerController::hitTestTileAtLocal(float localX, float localY) const noexcept {
+    if (hitTestButtonLocal(localX, localY) != DrawerButtonHit::None) return -1;
+    return hitTestTileLocal(localX, localY);
+}
+
+void DesktopDrawerController::setPressedTile(int itemIndex, double nowMs) {
+    if (dragActive_) return;
+    const int valid = (itemIndex >= 0 && itemIndex < static_cast<int>(items_.size())) ? itemIndex : -1;
+    if (valid == pressedTileIndex_) return;
+    pressedTileIndex_ = valid;
+    if (cfg_.reducedMotion) {
+        pressAnim_.snap(valid >= 0 ? 1.0f : 0.0f);
+    } else {
+        const motion::MotionSpec pressSpec{ 90.0f, { 0.22f, 1.0f, 0.36f, 1.0f }, false, 1.0f };
+        pressAnim_.animateTo(valid >= 0 ? 1.0f : 0.0f, nowMs, pressSpec, cfg_.speedMultiplier, -1.0f, true);
+    }
+}
+
+bool DesktopDrawerController::beginTileDrag(int itemIndex, float localX, float localY, double nowMs) {
+    if (itemIndex < 0 || itemIndex >= static_cast<int>(items_.size())) return false;
+    if (tilePosX_.size() != items_.size() || tilePosY_.size() != items_.size()) {
+        snapAllTilePositionsToHome();
+    }
+
+    const float d = dpiScale_;
+    const float tileW = cfg_.tileWidthDip * d;
+    const float tileH = cfg_.tileHeightDip * d;
+    const float tileLeft = gridViewportLocal_.left + tilePosX_[static_cast<size_t>(itemIndex)].value();
+    const float tileTop = gridViewportLocal_.top + tilePosY_[static_cast<size_t>(itemIndex)].value() - scrollAnim_.value();
+
+    dragActive_ = true;
+    dragFromIndex_ = itemIndex;
+    dragTargetIndex_ = itemIndex;
+    settlingTileIndex_ = -1;
+    pressedTileIndex_ = -1;
+    pressAnim_.snap(0.0f);
+
+    dragGrabOffsetX_ = std::clamp(localX - tileLeft, 0.0f, tileW);
+    dragGrabOffsetY_ = std::clamp(localY - tileTop, 0.0f, tileH);
+    dragCursorX_ = localX;
+    dragCursorY_ = localY;
+    cursorLocalX_ = localX;
+    cursorLocalY_ = localY;
+
+    hoveredButton_ = DrawerButtonHit::None;
+    hoveredTileIndex_ = -1;
+    const motion::MotionSpec hoverOut{ 120.0f, { 0.40f, 0.0f, 0.20f, 1.0f }, false, 1.0f };
+    for (auto& ha : hoverAnims_) {
+        ha.animateTo(0.0f, nowMs, hoverOut, cfg_.speedMultiplier);
+    }
+
+    if (cfg_.reducedMotion) {
+        dragLiftAnim_.snap(1.0f);
+    } else {
+        const motion::MotionSpec liftSpec{ 140.0f, { 0.20f, 0.90f, 0.30f, 1.0f }, false, 1.0f };
+        dragLiftAnim_.animateTo(1.0f, nowMs, liftSpec, cfg_.speedMultiplier, -1.0f, true);
+    }
+    recomputeDragTarget(nowMs);
+    return true;
+}
+
+bool DesktopDrawerController::updateTileDragLocal(float localX, float localY, double nowMs) {
+    if (!dragActive_) return false;
+    dragCursorX_ = localX;
+    dragCursorY_ = localY;
+    cursorLocalX_ = localX;
+    cursorLocalY_ = localY;
+    const bool insideCard = pointInRect(RectF{ 0.0f, 0.0f, cardRectScreen_.width(), cardRectScreen_.height() }, localX, localY);
+    if (insideCard != cursorInside_) {
+        cursorInside_ = insideCard;
+        cursorGlintAnim_.animateTo(insideCard ? 1.0f : 0.0f, nowMs,
+            motion::MotionSpec{ 180.0f, { 0.22f, 1.0f, 0.36f, 1.0f }, false, 1.0f });
+    }
+    recomputeDragTarget(nowMs);
+    return true;
+}
+
+DrawerDragEndResult DesktopDrawerController::endTileDrag(double nowMs, bool cancelled) {
+    if (!dragActive_) return DrawerDragEndResult{};
+
+    const int n = static_cast<int>(items_.size());
+    const int fromIdx = dragFromIndex_;
+    const int toIdx = cancelled ? fromIdx : dragTargetIndex_;
+    const RectF dragRc = computeDraggedTileRectLocal();
+    const float startContentX = dragRc.left - gridViewportLocal_.left;
+    const float startContentY = dragRc.top - gridViewportLocal_.top + scrollAnim_.value();
+
+    dragActive_ = false;
+    dragFromIndex_ = -1;
+    dragTargetIndex_ = -1;
+
+    const bool committed = (!cancelled && fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx && fromIdx < n && toIdx < n);
+    if (committed) {
+        moveElement(items_, fromIdx, toIdx);
+        moveElement(hoverAnims_, fromIdx, toIdx);
+        moveElement(tilePosX_, fromIdx, toIdx);
+        moveElement(tilePosY_, fromIdx, toIdx);
+    }
+
+    const int finalIdx = committed ? toIdx : fromIdx;
+    if (finalIdx >= 0 && finalIdx < n) {
+        tilePosX_[static_cast<size_t>(finalIdx)].snap(startContentX);
+        tilePosY_[static_cast<size_t>(finalIdx)].snap(startContentY);
+        settlingTileIndex_ = finalIdx;
+    } else {
+        settlingTileIndex_ = -1;
+    }
+
+    if (cfg_.reducedMotion) {
+        snapAllTilePositionsToHome();
+        dragLiftAnim_.snap(0.0f);
+        settlingTileIndex_ = -1;
+    } else {
+        const motion::MotionSpec settleSpec{ 165.0f, { 0.22f, 1.0f, 0.36f, 1.0f }, false, 1.0f };
+        for (int i = 0; i < n; ++i) {
+            const auto [tx, ty] = slotContentPos(i);
+            tilePosX_[static_cast<size_t>(i)].animateTo(tx, nowMs, settleSpec, cfg_.speedMultiplier, -1.0f, true);
+            tilePosY_[static_cast<size_t>(i)].animateTo(ty, nowMs, settleSpec, cfg_.speedMultiplier, -1.0f, true);
+        }
+        dragLiftAnim_.animateTo(0.0f, nowMs, settleSpec, cfg_.speedMultiplier, -1.0f, true);
+    }
+
+    return DrawerDragEndResult{ true, committed, fromIdx, finalIdx };
 }
 
 DrawerButtonHit DesktopDrawerController::hitTestButtonLocal(float lx, float ly) const noexcept {
@@ -447,7 +781,9 @@ bool DesktopDrawerController::onWheel(float deltaNotches, double nowMs) {
     const float nextTarget = std::clamp(scrollTargetPx_ - deltaNotches * stepPx, 0.0f, maxScrollPx_);
     if (std::fabs(nextTarget - scrollTargetPx_) < 0.25f) return false;
     scrollTargetPx_ = nextTarget;
-    const motion::MotionSpec scrollSpec{ 180.0f, { 0.22f, 1.0f, 0.36f, 1.0f }, false, 1.0f };
+    // Gentle ease-out over ~320ms: the old 180ms / (0.22,1.0) curve moved ~60px in the first frame and stopped
+    // dead between wheel notches, which read as stutter. A longer glide lets consecutive notches chain smoothly.
+    const motion::MotionSpec scrollSpec{ 320.0f, { 0.25f, 0.55f, 0.30f, 1.0f }, false, 1.0f };
     scrollAnim_.animateTo(scrollTargetPx_, nowMs, scrollSpec, cfg_.speedMultiplier, -1.0f, scrollAnim_.isActive());
     return true;
 }
@@ -471,6 +807,11 @@ DrawerVisualSnapshot DesktopDrawerController::buildSnapshot() const {
     snap.totalRows = totalRows_;
     snap.hoveredButton = hoveredButton_;
     snap.hoveredTileIndex = hoveredTileIndex_;
+    snap.dragActive = dragActive_;
+    snap.dragFromIndex = dragFromIndex_;
+    snap.dragTargetIndex = dragTargetIndex_;
+    snap.settlingTileIndex = settlingTileIndex_;
+    snap.dragLiftProgress = std::clamp(dragLiftAnim_.value(), 0.0f, 1.0f);
     snap.cornerRadiusPx = cfg_.cornerRadiusDip * dpiScale_;
     snap.phaseTimeSec = static_cast<float>(elapsedSec_);
 
@@ -520,33 +861,85 @@ DrawerVisualSnapshot DesktopDrawerController::buildSnapshot() const {
     const float gapY = cfg_.tileGapY * d;
     const float pitchY = std::max(1.0f, tileH + gapY);
     const int nItems = static_cast<int>(items_.size());
+    if (dragActive_ && dragTargetIndex_ >= 0 && dragTargetIndex_ < nItems) {
+        const auto [px, py] = slotContentPos(dragTargetIndex_);
+        const float pl = gridViewportLocal_.left + px;
+        const float pt = gridViewportLocal_.top + py - snap.scrollOffsetPx;
+        snap.dragPlaceholderRectLocal = RectF{ pl, pt, pl + tileW, pt + tileH };
+    }
     if (nItems > 0 && columns_ > 0) {
         const float padVis = 8.0f * d;
-        const int firstRow = std::max(0, static_cast<int>(std::floor((snap.scrollOffsetPx - padVis - tileH) / pitchY)));
-        const int lastRow = std::min(totalRows_ - 1,
-            static_cast<int>(std::floor((snap.scrollOffsetPx + gridViewportLocal_.height() + padVis) / pitchY)));
-        const int firstIdx = std::max(0, firstRow * columns_);
-        const int lastIdx = std::min(nItems - 1, (lastRow + 1) * columns_ - 1);
-        if (lastIdx >= firstIdx) {
-            snap.tiles.reserve(static_cast<size_t>(lastIdx - firstIdx + 1));
-            for (int i = firstIdx; i <= lastIdx; ++i) {
+        const bool useAnimatedPos = dragActive_ || settlingTileIndex_ >= 0 || isTileMotionActive();
+        const float pressVal = std::clamp(pressAnim_.value(), 0.0f, 1.0f);
+
+        auto buildTileVisual = [&](int i, bool isDragged, bool isSettling) -> DrawerTileVisual {
+            RectF rc{};
+            if (isDragged) {
+                rc = computeDraggedTileRectLocal();
+            } else if (useAnimatedPos && i < static_cast<int>(tilePosX_.size()) && i < static_cast<int>(tilePosY_.size())) {
+                const float left = gridViewportLocal_.left + tilePosX_[static_cast<size_t>(i)].value();
+                const float top = gridViewportLocal_.top + tilePosY_[static_cast<size_t>(i)].value() - snap.scrollOffsetPx;
+                rc = RectF{ left, top, left + tileW, top + tileH };
+            } else {
                 const int row = i / columns_;
                 const int col = i % columns_;
                 const float left = gridViewportLocal_.left + static_cast<float>(col) * (tileW + gapX);
                 const float top = gridViewportLocal_.top + static_cast<float>(row) * pitchY - snap.scrollOffsetPx;
-                if (top + tileH < gridViewportLocal_.top - padVis || top > gridViewportLocal_.bottom + padVis) {
+                rc = RectF{ left, top, left + tileW, top + tileH };
+            }
+            const float hVal = (!dragActive_ && i < static_cast<int>(hoverAnims_.size()))
+                ? std::clamp(hoverAnims_[static_cast<size_t>(i)].value(), 0.0f, 1.0f)
+                : 0.0f;
+            const float lift = (isDragged || isSettling) ? snap.dragLiftProgress : 0.0f;
+            const float pVal = (!dragActive_ && i == pressedTileIndex_) ? pressVal : 0.0f;
+            float scale = 1.0f;
+            if (!cfg_.reducedMotion) {
+                scale = (1.0f + 0.08f * hVal + 0.12f * lift) * (1.0f - 0.05f * pVal);
+            }
+            DrawerTileVisual tv{};
+            tv.itemIndex = i;
+            tv.tileRectLocal = rc;
+            tv.hoverAlpha = isDragged ? 0.0f : hVal;
+            tv.hoverScale = scale;
+            tv.liftProgress = lift;
+            tv.pressProgress = pVal;
+            tv.hovered = (!dragActive_ && i == hoveredTileIndex_);
+            tv.isDragged = isDragged;
+            tv.isSettling = isSettling;
+            return tv;
+        };
+
+        if (!useAnimatedPos) {
+            const int firstRow = std::max(0, static_cast<int>(std::floor((snap.scrollOffsetPx - padVis - tileH) / pitchY)));
+            const int lastRow = std::min(totalRows_ - 1,
+                static_cast<int>(std::floor((snap.scrollOffsetPx + gridViewportLocal_.height() + padVis) / pitchY)));
+            const int firstIdx = std::max(0, firstRow * columns_);
+            const int lastIdx = std::min(nItems - 1, (lastRow + 1) * columns_ - 1);
+            if (lastIdx >= firstIdx) {
+                snap.tiles.reserve(static_cast<size_t>(lastIdx - firstIdx + 1));
+                for (int i = firstIdx; i <= lastIdx; ++i) {
+                    const DrawerTileVisual tv = buildTileVisual(i, false, false);
+                    if (tv.tileRectLocal.bottom < gridViewportLocal_.top - padVis ||
+                        tv.tileRectLocal.top > gridViewportLocal_.bottom + padVis) {
+                        continue;
+                    }
+                    snap.tiles.push_back(tv);
+                }
+            }
+        } else {
+            const int topIndex = dragActive_ ? dragFromIndex_ : settlingTileIndex_;
+            snap.tiles.reserve(static_cast<size_t>(nItems));
+            for (int i = 0; i < nItems; ++i) {
+                if (i == topIndex) continue;
+                const DrawerTileVisual tv = buildTileVisual(i, false, false);
+                if (tv.tileRectLocal.bottom < gridViewportLocal_.top - padVis ||
+                    tv.tileRectLocal.top > gridViewportLocal_.bottom + padVis) {
                     continue;
                 }
-                const float hVal = (i < static_cast<int>(hoverAnims_.size()))
-                    ? std::clamp(hoverAnims_[static_cast<size_t>(i)].value(), 0.0f, 1.0f)
-                    : 0.0f;
-                DrawerTileVisual tv{};
-                tv.itemIndex = i;
-                tv.tileRectLocal = RectF{ left, top, left + tileW, top + tileH };
-                tv.hoverAlpha = hVal;
-                tv.hoverScale = cfg_.reducedMotion ? 1.0f : (1.0f + 0.08f * hVal);
-                tv.hovered = (i == hoveredTileIndex_);
                 snap.tiles.push_back(tv);
+            }
+            if (topIndex >= 0 && topIndex < nItems) {
+                snap.tiles.push_back(buildTileVisual(topIndex, dragActive_, !dragActive_ && topIndex == settlingTileIndex_));
             }
         }
     }

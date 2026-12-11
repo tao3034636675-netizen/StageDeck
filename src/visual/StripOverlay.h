@@ -132,6 +132,11 @@ public:
     ID3D11Device* d3dDevice() const noexcept;
     CaptureService* captureService() noexcept { return captures_.get(); }
     const CaptureService* captureService() const noexcept { return captures_.get(); }
+    bool isDeviceLost() const noexcept;
+    bool recoverFromDeviceLost();
+    uint64_t deviceRecoveryCount() const noexcept { return deviceRecoveryCount_; }
+    void setDeviceRecoveredCallback(std::function<void(ID3D11Device*, CaptureService*)> cb);
+    void checkInputHook();
     RECT monitorRect() const noexcept { return monitorRect_; }
     float dpiScale() const noexcept { return dpiScale_; }
     double currentClockMs() noexcept { return clockNow(); }
@@ -156,6 +161,8 @@ public:
     void setControllerConfig(const core::StripControllerConfig& config);
     void setDesktopVisibleContext(bool desktopOrEmptyStage);
     void setFullscreenHidden(bool hidden);
+    void setVramSleep(bool sleeping);
+    bool isVramSleeping() const noexcept { return vramSleep_; }
     bool toggleHotkeyReveal();
     void setTargetMonitor(HMONITOR mon) noexcept { targetMonitor_ = mon; }
     void setExcludedGroups(std::unordered_set<GroupId> groups);
@@ -213,7 +220,6 @@ private:
     void onDesktopClickMessage();
     void syncAfterInput();
     void publishInput() noexcept;
-    void checkInputHook();
     bool updateMonitorMetrics();
     bool resizeOverlayToFit();
     void updateCaptureSources();
@@ -273,6 +279,7 @@ private:
     bool captureDirtyPending_ = false;
     bool captureDesktopClicks_ = false;
     bool hoverShowTitle_ = false;
+    bool vramSleep_ = false;
     GroupId lastNotifiedHoverGroup_ = 0;
     GroupId pillRenderedGroup_ = 0;
     std::wstring pillRenderedTitle_;
@@ -291,6 +298,9 @@ private:
     std::function<void(GroupId, int, int)> cardContextMenuCallback_;
     std::function<void(GroupId)> hoverChangedCallback_;
     std::function<void(int)> scrollChangedCallback_;
+    std::function<void(ID3D11Device*, CaptureService*)> deviceRecoveredCallback_;
+    double lastDeviceRecoveryMs_ = -1e9;
+    uint64_t deviceRecoveryCount_ = 0;
 
     struct PendingCardPress {
         bool active = false;

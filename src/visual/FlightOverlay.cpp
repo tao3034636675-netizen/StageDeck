@@ -299,13 +299,48 @@ struct FlightOverlay::Impl {
         return SUCCEEDED(device->CreateRasterizerState(&rasterDesc, &rasterizer));
     }
 
+    bool ensureSwapChain() {
+        if (swapChain && renderTarget) return true;
+        if (!device || !composition || !visual || !target || width == 0 || height == 0) return false;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(device.As(&dxgi)) ||
+            FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+            return false;
+        }
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = width;
+        scd.Height = height;
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 3;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &scd, nullptr, &swapChain)) ||
+            FAILED(visual->SetContent(swapChain.Get())) ||
+            FAILED(target->SetRoot(visual.Get())) ||
+            FAILED(composition->Commit())) {
+            swapChain.Reset();
+            return false;
+        }
+        return attachBackBuffer();
+    }
+
     bool attachBackBuffer() {
         return SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) &&
             SUCCEEDED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTarget));
     }
 
     bool resize(uint32_t w, uint32_t h) {
-        if (!swapChain || w == 0 || h == 0) return false;
+        if (w == 0 || h == 0) return false;
+        if (!swapChain) {
+            width = w;
+            height = h;
+            return device != nullptr;
+        }
         if (w == width && h == height) return true;
         context->OMSetRenderTargets(0, nullptr, nullptr);
         renderTarget.Reset();
@@ -417,6 +452,20 @@ bool FlightOverlay::start(
     const BOOL excludePeek = TRUE;
     DwmSetWindowAttribute(hwnd_, DWMWA_EXCLUDED_FROM_PEEK, &excludePeek, sizeof(excludePeek));
 
+    if (!initGpuForWindow(sharedDevice)) {
+        stop();
+        return false;
+    }
+
+    shown_ = false;
+    ShowWindow(hwnd_, SW_HIDE);
+    SD_LOG_INFO("flight", "FlightOverlay started (%ux%u @ %.0f%%)", widthPx_, heightPx_, dpiScale_ * 100.0f);
+    return true;
+}
+
+bool FlightOverlay::initGpuForWindow(ID3D11Device* sharedDevice) {
+    if (!hwnd_ || !sharedDevice) return false;
+    impl_.reset();
     impl_ = std::make_unique<Impl>();
     impl_->device = sharedDevice;
     sharedDevice->GetImmediateContext(&impl_->context);
@@ -424,7 +473,7 @@ bool FlightOverlay::start(
     impl_->height = heightPx_;
     if (!impl_->createResources()) {
         SD_LOG_ERROR("flight", "FlightOverlay shader/resource creation failed");
-        stop();
+        impl_.reset();
         return false;
     }
 
@@ -434,7 +483,7 @@ bool FlightOverlay::start(
     if (FAILED(impl_->device.As(&dxgi)) ||
         FAILED(dxgi->GetAdapter(&adapter)) ||
         FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
-        stop();
+        impl_.reset();
         return false;
     }
 
@@ -456,13 +505,25 @@ bool FlightOverlay::start(
         FAILED(impl_->composition->Commit()) ||
         !impl_->attachBackBuffer()) {
         SD_LOG_ERROR("flight", "FlightOverlay swapchain/DComp setup failed");
-        stop();
+        impl_.reset();
         return false;
     }
+    return true;
+}
 
+bool FlightOverlay::isDeviceLost() const noexcept {
+    return !impl_ || !impl_->device || FAILED(impl_->device->GetDeviceRemovedReason());
+}
+
+bool FlightOverlay::rebindDevice(ID3D11Device* sharedDevice, CaptureService* sharedCaptures) {
+    if (!hwnd_ || !sharedDevice || !sharedCaptures) return false;
     shown_ = false;
     ShowWindow(hwnd_, SW_HIDE);
-    SD_LOG_INFO("flight", "FlightOverlay started (%ux%u @ %.0f%%)", widthPx_, heightPx_, dpiScale_ * 100.0f);
+    captures_ = sharedCaptures;
+    if (!initGpuForWindow(sharedDevice)) {
+        return false;
+    }
+    SD_LOG_INFO("flight", "FlightOverlay rebound to recovered D3D11 device (%ux%u)", widthPx_, heightPx_);
     return true;
 }
 
@@ -499,12 +560,14 @@ bool FlightOverlay::render(
     const layout::LayoutTokens& tokens,
     HWND topBarHwnd,
     HWND topBarPopupHwnd) {
-    if (!hwnd_ || !impl_ || !impl_->renderTarget || !captures_) return false;
+    if (!hwnd_ || !impl_ || !captures_) return false;
+    if (!items.empty() && !impl_->renderTarget && !impl_->ensureSwapChain()) return false;
 
     if (items.empty()) {
         clearAndHide();
         return true;
     }
+    if (!impl_->renderTarget) return false;
 
     const bool justShown = !shown_;
     if (justShown) {
@@ -659,6 +722,36 @@ void FlightOverlay::clearAndHide() {
         }
     }
     ShowWindow(hwnd_, SW_HIDE);
+}
+
+void FlightOverlay::suspendGpu() noexcept {
+    if (!impl_) return;
+    clearAndHide();
+    shown_ = false;
+    if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    if (impl_->context) {
+        impl_->context->OMSetRenderTargets(0, nullptr, nullptr);
+        impl_->context->ClearState();
+    }
+    if (impl_->visual && impl_->composition) {
+        impl_->visual->SetContent(nullptr);
+        impl_->composition->Commit();
+    }
+    impl_->renderTarget.Reset();
+    impl_->backBuffer.Reset();
+    impl_->swapChain.Reset();
+    if (impl_->context) {
+        impl_->context->Flush();
+    }
+    ComPtr<IDXGIDevice3> d3;
+    if (impl_->device && SUCCEEDED(impl_->device.As(&d3)) && d3) {
+        d3->Trim();
+    }
+}
+
+bool FlightOverlay::resumeGpu() {
+    if (!impl_) return false;
+    return impl_->ensureSwapChain();
 }
 
 LRESULT CALLBACK FlightOverlay::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
